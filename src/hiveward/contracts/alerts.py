@@ -2,11 +2,20 @@
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from hiveward.contracts.policy import ActionTier, SanitizationFlag
+from hiveward.contracts.remediation import PatchProposal, SandboxProof
+
+RemediationStatus = Literal[
+    "not_applicable",
+    "blocked_by_quarantine",
+    "blocked_by_policy",
+    "sandbox_verified",
+    "sandbox_failed",
+]
 
 
 class Severity(StrEnum):
@@ -85,4 +94,7 @@ class SocAlertCard(BaseModel):
     quarantine_enforced: bool = False
     evidence_excerpts: list[str] = Field(default_factory=list)
     timeline: list[str] = Field(default_factory=list)
+    patch_proposal: PatchProposal | None = None
+    sandbox_proof: SandboxProof | None = None
+    remediation_status: RemediationStatus = "not_applicable"
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

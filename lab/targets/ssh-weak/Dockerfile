@@ -46,7 +46,8 @@ RUN cat <<'EOF' > /usr/local/bin/entrypoint.sh
 set -euo pipefail
 
 KEY_DIR="/run/hiveward-keys"
-mkdir -p "${KEY_DIR}" /home/labops/.ssh /var/log
+[[ -d "${KEY_DIR}" ]] || mkdir -p "${KEY_DIR}"
+mkdir -p /home/labops/.ssh /var/log
 touch /var/log/auth.log
 
 if [[ ! -s "${KEY_DIR}/labops_ed25519" ]]; then
@@ -59,7 +60,9 @@ chmod 755 /home/labops
 chmod 700 /home/labops/.ssh
 chmod 600 /home/labops/.ssh/authorized_keys
 # Readable inside the shared read-only volume; redteam-runner copies to /tmp with 0600.
-chmod 644 "${KEY_DIR}/labops_ed25519"
+if [[ -w "${KEY_DIR}/labops_ed25519" ]]; then
+  chmod 644 "${KEY_DIR}/labops_ed25519"
+fi
 
 exec /usr/sbin/sshd -D -e 2>&1 | tee -a /var/log/auth.log
 EOF

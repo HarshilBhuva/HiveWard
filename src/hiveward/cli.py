@@ -12,6 +12,7 @@ from hiveward import __version__
 from hiveward.contracts.alerts import TelemetryEvent
 from hiveward.runtime.audit import AuditLogger
 from hiveward.runtime.docker_hygiene import (
+    ZeroResidueDockerContext,
     cleanup_managed_resources,
     snapshot_docker_state,
 )
@@ -190,6 +191,87 @@ def analyze(
             f"{alert.finding.title}"
         )
     typer.echo(f"\nwrote {len(alerts)} SOC alert card(s) to {output_path}")
+
+
+@app.command(name="verify-lab")
+def verify_lab(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", help="Path to JSONL file of TelemetryEvent records."),
+    ],
+    output_path: Annotated[
+        Path,
+        typer.Option("--output", help="Path to write dispatched SocAlertCard JSON/JSONL output."),
+    ],
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional path to append JSONL audit logs."),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="LLM backend mode: heuristic or llm."),
+    ] = "heuristic",
+    run_id: Annotated[
+        str,
+        typer.Option("--run-id", help="Run identifier for audit logs and manifest."),
+    ] = "lab-verify",
+) -> None:
+    """Run triage plus clone-only sandbox Dual Verification Gate against the live lab."""
+    if not input_path.is_file():
+        typer.echo(f"input file not found: {input_path}", err=True)
+        raise typer.Exit(code=1)
+
+    events: list[TelemetryEvent] = []
+    for raw_line in input_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        events.append(TelemetryEvent.model_validate_json(stripped))
+
+    llm_client = build_llm_client(mode=mode)
+    dispatcher = StructuredJsonDispatcher(output_path=output_path)
+    audit = AuditLogger(audit_log) if audit_log is not None else None
+    orchestrator = Orchestrator(
+        llm_client=llm_client,
+        dispatcher=dispatcher,
+        audit_logger=audit,
+    )
+
+    try:
+        with ZeroResidueDockerContext(run_id=run_id) as hygiene:
+            alerts = orchestrator.run_remediation_loop_sync(
+                events,
+                enable_sandbox=True,
+                hygiene=hygiene,
+                run_id=run_id,
+            )
+    except DockerException as exc:
+        typer.echo(f"verify-lab docker error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"{'SEVERITY':<9} {'ATTACK/CVE':<22} {'TARGET':<20} "
+        f"{'QUAR':<5} {'REMEDIATION':<22} {'SEC_CHECK':<10} AVAIL_CHECK"
+    )
+    for alert in alerts:
+        ids = ",".join(alert.mitre_attack_ids + alert.cve_ids) or "-"
+        quar = "YES" if alert.quarantine_enforced else "no"
+        if alert.sandbox_proof is not None:
+            sec = "PASS" if alert.sandbox_proof.security_check_passed else "FAIL"
+            avail = "PASS" if alert.sandbox_proof.availability_check_passed else "FAIL"
+        else:
+            sec = "-"
+            avail = "-"
+        typer.echo(
+            f"{alert.finding.severity.value.upper():<9} "
+            f"{ids:<22} "
+            f"{alert.finding.target_id:<20} "
+            f"{quar:<5} "
+            f"{alert.remediation_status:<22} "
+            f"{sec:<10} "
+            f"{avail}"
+        )
+    typer.echo(f"\nwrote {len(alerts)} verified SOC alert card(s) to {output_path}")
 
 
 if __name__ == "__main__":

@@ -153,7 +153,9 @@ def _safe_remove_image(client: docker.DockerClient, image_id: str) -> bool:
     try:
         client.images.remove(image=image_id, force=True, noprune=False)
         return True
-    except (NotFound, APIError) as exc:
+    except NotFound:
+        return False
+    except APIError as exc:
         logger.warning("docker_image_remove_failed", image_id=image_id, error=str(exc))
         return False
 
@@ -250,6 +252,13 @@ class ZeroResidueDockerContext:
         if extra:
             merged.update(extra)
         return merged
+
+    def register_image_id(self, image_id: str) -> None:
+        """Register a newly created/committed image ID for guaranteed teardown."""
+        if image_id and (
+            self._pre_snapshot is None or image_id not in self._pre_snapshot.image_ids
+        ):
+            self._tracked_image_ids.add(str(image_id))
 
     def pull_image(self, repository: str, tag: str | None = None) -> Image:
         """Pull an image and record its ID for guaranteed teardown if newly pulled."""

@@ -1,4 +1,4 @@
-"""Async pipeline orchestrator coordinating Monitor, Analyst, Quarantine, and SOC dispatch."""
+"""Async pipeline orchestrator coordinating Monitor, Analyst, Quarantine, Patch, and Sandbox."""
 
 import asyncio
 import uuid
@@ -9,16 +9,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from hiveward.agents.analyst import AnalystSubagent
 from hiveward.agents.base import LLMClient
 from hiveward.agents.monitor import MonitorSubagent
+from hiveward.agents.patcher import PatchSubagent
 from hiveward.contracts.alerts import (
     Finding,
+    RemediationStatus,
     SocAlertCard,
     TelemetryCluster,
     TelemetryEvent,
 )
 from hiveward.contracts.remediation import PatchProposal, SandboxProof
+from hiveward.policy.gatekeeper import Gatekeeper, can_enter_sandbox
 from hiveward.policy.quarantine import enforce_quarantine
 from hiveward.runtime.audit import ArtifactManifest, AuditLogger
+from hiveward.runtime.docker_hygiene import ZeroResidueDockerContext
 from hiveward.runtime.llm_client import build_llm_client
+from hiveward.runtime.sandbox import SandboxRunner
 from hiveward.soc.dispatcher import AlertDispatcher, StructuredJsonDispatcher
 
 
@@ -34,7 +39,15 @@ class PipelineResult(BaseModel):
     alerts: list[SocAlertCard] = Field(default_factory=list)
 
 
-def _build_alert_card(finding: Finding, cluster: TelemetryCluster) -> SocAlertCard:
+def _build_alert_card(
+    finding: Finding,
+    cluster: TelemetryCluster,
+    *,
+    patch_proposal: PatchProposal | None = None,
+    sandbox_proof: SandboxProof | None = None,
+    remediation_status: RemediationStatus = "not_applicable",
+    verification_status: str = "triaged",
+) -> SocAlertCard:
     excerpts = [ev.raw_message[:200] for ev in cluster.events[:5]]
     timeline = [
         f"{ev.timestamp.isoformat()} [{ev.source}] {ev.event_id}" for ev in cluster.events[:5]
@@ -46,17 +59,21 @@ def _build_alert_card(finding: Finding, cluster: TelemetryCluster) -> SocAlertCa
         finding=finding,
         recommended_tier=finding.recommended_action_tier,
         summary=summary[:2_048],
-        verification_status="triaged",
+        verification_status=verification_status,
+        artifact_sha256=sandbox_proof.diff_sha256 if sandbox_proof is not None else None,
         mitre_attack_ids=list(finding.mitre_attack_ids),
         cve_ids=list(finding.cve_ids),
         quarantine_enforced=finding.quarantine_enforced,
         evidence_excerpts=excerpts,
         timeline=timeline,
+        patch_proposal=patch_proposal,
+        sandbox_proof=sandbox_proof,
+        remediation_status=remediation_status,
     )
 
 
 class Orchestrator:
-    """Coordinates ephemeral read-only subagents, quarantine policy, and SOC alerting."""
+    """Coordinates ephemeral subagents, quarantine, gatekeeper, sandbox, and SOC alerting."""
 
     def __init__(
         self,
@@ -64,11 +81,15 @@ class Orchestrator:
         llm_client: LLMClient | None = None,
         dispatcher: AlertDispatcher | None = None,
         audit_logger: AuditLogger | None = None,
+        gatekeeper: Gatekeeper | None = None,
+        sandbox_runner: SandboxRunner | None = None,
         max_concurrency: int = 3,
     ) -> None:
         self._llm_client = llm_client or build_llm_client()
         self._dispatcher: AlertDispatcher = dispatcher or StructuredJsonDispatcher()
         self._audit_logger = audit_logger
+        self._gatekeeper = gatekeeper or Gatekeeper()
+        self._sandbox_runner = sandbox_runner or SandboxRunner(gatekeeper=self._gatekeeper)
         self._max_concurrency = max(1, max_concurrency)
 
     def _audit(self, event_type: str, payload: dict[str, object], *, run_id: str) -> None:
@@ -81,7 +102,7 @@ class Orchestrator:
         semaphore: asyncio.Semaphore,
         *,
         run_id: str,
-    ) -> tuple[Finding, SocAlertCard]:
+    ) -> tuple[TelemetryCluster, Finding]:
         async with semaphore:
             # Spawn a fresh ephemeral AnalystSubagent per cluster (no cross-incident state).
             analyst = AnalystSubagent(llm_client=self._llm_client)
@@ -115,8 +136,100 @@ class Orchestrator:
                     run_id=run_id,
                 )
 
-            alert = _build_alert_card(enforced, cluster)
-            return enforced, alert
+            return cluster, enforced
+
+    def _remediate_finding(
+        self,
+        cluster: TelemetryCluster,
+        finding: Finding,
+        *,
+        enable_sandbox: bool,
+        hygiene: ZeroResidueDockerContext | None,
+        run_id: str,
+    ) -> SocAlertCard:
+        eligibility = can_enter_sandbox(finding)
+        if not eligibility.allowed:
+            status: RemediationStatus = (
+                "blocked_by_quarantine" if finding.quarantine_enforced else "blocked_by_policy"
+            )
+            self._audit(
+                "remediation_blocked",
+                {
+                    "finding_id": finding.finding_id,
+                    "target_id": finding.target_id,
+                    "status": status,
+                    "reasons": eligibility.reasons,
+                },
+                run_id=run_id,
+            )
+            return _build_alert_card(
+                finding,
+                cluster,
+                remediation_status=status,
+                verification_status=status,
+            )
+
+        if not enable_sandbox or hygiene is None:
+            return _build_alert_card(finding, cluster)
+
+        # Spawn fresh ephemeral PatchSubagent per eligible finding.
+        patcher = PatchSubagent(llm_client=self._llm_client)
+        proposal = patcher.run(finding)
+        self._audit(
+            "patch_proposed",
+            {
+                "finding_id": finding.finding_id,
+                "proposal_id": proposal.proposal_id,
+                "target_id": proposal.target_id,
+                "action_kinds": [a.kind for a in proposal.actions],
+            },
+            run_id=run_id,
+        )
+
+        decision = self._gatekeeper.validate_patch_proposal(proposal)
+        if not decision.allowed:
+            self._audit(
+                "remediation_blocked",
+                {
+                    "finding_id": finding.finding_id,
+                    "proposal_id": proposal.proposal_id,
+                    "status": "blocked_by_policy",
+                    "reasons": decision.reasons,
+                },
+                run_id=run_id,
+            )
+            return _build_alert_card(
+                finding,
+                cluster,
+                patch_proposal=proposal,
+                remediation_status="blocked_by_policy",
+                verification_status="blocked_by_policy",
+            )
+
+        proof = self._sandbox_runner.verify_proposal(proposal, hygiene)
+        proposal_with_diff = proposal.model_copy(update={"config_diff": proof.config_diff})
+        rem_status: RemediationStatus = "sandbox_verified" if proof.verified else "sandbox_failed"
+        self._audit(
+            rem_status,
+            {
+                "finding_id": finding.finding_id,
+                "proposal_id": proposal.proposal_id,
+                "proof_id": proof.proof_id,
+                "security_check_passed": proof.security_check_passed,
+                "availability_check_passed": proof.availability_check_passed,
+                "sandbox_cleaned": proof.sandbox_cleaned,
+                "diff_sha256": proof.diff_sha256,
+            },
+            run_id=run_id,
+        )
+        return _build_alert_card(
+            finding,
+            cluster,
+            patch_proposal=proposal_with_diff,
+            sandbox_proof=proof,
+            remediation_status=rem_status,
+            verification_status=rem_status,
+        )
 
     async def run_triage(
         self,
@@ -125,8 +238,28 @@ class Orchestrator:
         run_id: str | None = None,
     ) -> list[SocAlertCard]:
         """Run Monitor -> ephemeral Analyst(s) -> Quarantine -> SOC dispatch."""
+        return await self.run_remediation_loop(
+            events,
+            enable_sandbox=False,
+            hygiene=None,
+            run_id=run_id,
+        )
+
+    async def run_remediation_loop(
+        self,
+        events: list[TelemetryEvent],
+        *,
+        enable_sandbox: bool = False,
+        hygiene: ZeroResidueDockerContext | None = None,
+        run_id: str | None = None,
+    ) -> list[SocAlertCard]:
+        """Run full Monitor -> Analyst -> Quarantine -> (optional) Patch + Sandbox loop."""
         active_run_id = run_id or uuid.uuid4().hex[:16]
-        self._audit("triage_started", {"event_count": len(events)}, run_id=active_run_id)
+        self._audit(
+            "triage_started",
+            {"event_count": len(events), "enable_sandbox": enable_sandbox},
+            run_id=active_run_id,
+        )
 
         monitor = MonitorSubagent()
         clusters = monitor.run(events)
@@ -140,12 +273,19 @@ class Orchestrator:
         )
 
         semaphore = asyncio.Semaphore(self._max_concurrency)
-        results = await asyncio.gather(
+        analyzed = await asyncio.gather(
             *(self._analyze_cluster(c, semaphore, run_id=active_run_id) for c in clusters)
         )
 
         alerts: list[SocAlertCard] = []
-        for _finding, alert in results:
+        for cluster, finding in analyzed:
+            alert = self._remediate_finding(
+                cluster,
+                finding,
+                enable_sandbox=enable_sandbox,
+                hygiene=hygiene,
+                run_id=active_run_id,
+            )
             self._dispatcher.dispatch(alert)
             alerts.append(alert)
             self._audit(
@@ -157,6 +297,7 @@ class Orchestrator:
                     "target_id": alert.finding.target_id,
                     "quarantine_enforced": alert.quarantine_enforced,
                     "recommended_tier": alert.recommended_tier.value,
+                    "remediation_status": alert.remediation_status,
                 },
                 run_id=active_run_id,
             )
@@ -182,6 +323,24 @@ class Orchestrator:
     ) -> list[SocAlertCard]:
         """Synchronous convenience wrapper around ``run_triage``."""
         return asyncio.run(self.run_triage(events, run_id=run_id))
+
+    def run_remediation_loop_sync(
+        self,
+        events: list[TelemetryEvent],
+        *,
+        enable_sandbox: bool = False,
+        hygiene: ZeroResidueDockerContext | None = None,
+        run_id: str | None = None,
+    ) -> list[SocAlertCard]:
+        """Synchronous convenience wrapper around ``run_remediation_loop``."""
+        return asyncio.run(
+            self.run_remediation_loop(
+                events,
+                enable_sandbox=enable_sandbox,
+                hygiene=hygiene,
+                run_id=run_id,
+            )
+        )
 
     def build_manifest(self, run_id: str, paths: list[Path]) -> ArtifactManifest:
         """Build a SHA-256 artifact manifest for the provided output files."""

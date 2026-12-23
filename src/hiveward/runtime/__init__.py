@@ -18,7 +18,13 @@ from hiveward.runtime.llm_client import (
     build_llm_client,
 )
 from hiveward.runtime.orchestrator import Orchestrator, PipelineResult
-from hiveward.runtime.sandbox import SandboxConfig, SandboxRunner
+from hiveward.runtime.sandbox import (
+    SandboxConfig,
+    SandboxRunner,
+    apply_apache_root_restriction,
+    apply_sshd_hardening,
+    compute_unified_diff,
+)
 from hiveward.runtime.telemetry import (
     collect_container_telemetry,
     parse_apache_logs,
@@ -42,10 +48,13 @@ __all__ = [
     "SandboxConfig",
     "SandboxRunner",
     "ZeroResidueDockerContext",
+    "apply_apache_root_restriction",
+    "apply_sshd_hardening",
     "build_llm_client",
     "cleanup_managed_resources",
     "collect_container_telemetry",
     "compute_sha256",
+    "compute_unified_diff",
     "parse_apache_logs",
     "parse_ssh_logs",
     "snapshot_docker_state",

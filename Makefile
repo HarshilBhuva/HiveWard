@@ -1,4 +1,4 @@
-.PHONY: setup lint typecheck security test test-docker-hygiene lab-run lab-analyze check
+.PHONY: setup lint typecheck security test test-docker-hygiene lab-run lab-analyze lab-verify check
 
 VENV_BIN := .venv/bin
 PYTHON := $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
@@ -42,6 +42,17 @@ lab-analyze:
 		docker compose -f lab/docker-compose.yml --profile lite up --no-log-prefix --exit-code-from hiveward-redteam-runner hiveward-redteam-runner | tee "$${OUT_DIR}/scenarios.json"; \
 		$(VENV_BIN)/hiveward collect-logs --audit-log "$${OUT_DIR}/telemetry.jsonl" --run-id "lab-analyze" > "$${OUT_DIR}/events.jsonl"; \
 		$(VENV_BIN)/hiveward analyze --input "$${OUT_DIR}/events.jsonl" --output "$${OUT_DIR}/alerts.json" --audit-log "$${OUT_DIR}/audit.jsonl" --mode "$${HIVEWARD_LLM_MODE:-heuristic}" --run-id "lab-analyze" \
+	'
+
+lab-verify:
+	./scripts/ephemeral_run.sh bash -euo pipefail -c '\
+		OUT_DIR="$${HIVEWARD_LAB_OUT:-artifacts/lab-verify}"; \
+		mkdir -p "$${OUT_DIR}"; \
+		docker compose -f lab/docker-compose.yml --profile lite build --no-cache; \
+		docker compose -f lab/docker-compose.yml --profile lite up -d hiveward-target-ssh hiveward-target-web; \
+		docker compose -f lab/docker-compose.yml --profile lite up --no-log-prefix --exit-code-from hiveward-redteam-runner hiveward-redteam-runner | tee "$${OUT_DIR}/scenarios.json"; \
+		$(VENV_BIN)/hiveward collect-logs --audit-log "$${OUT_DIR}/telemetry.jsonl" --run-id "lab-verify" > "$${OUT_DIR}/events.jsonl"; \
+		$(VENV_BIN)/hiveward verify-lab --input "$${OUT_DIR}/events.jsonl" --output "$${OUT_DIR}/alerts.json" --audit-log "$${OUT_DIR}/audit.jsonl" --mode "$${HIVEWARD_LLM_MODE:-heuristic}" --run-id "lab-verify" \
 	'
 
 check: lint typecheck security test

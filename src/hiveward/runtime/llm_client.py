@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from hiveward.contracts.alerts import Finding, Severity
 from hiveward.contracts.policy import ActionTier
+from hiveward.contracts.remediation import PatchAction, PatchProposal
 
 if TYPE_CHECKING:
     from hiveward.agents.base import LLMClient
@@ -128,9 +129,12 @@ class DeterministicHeuristicLLMClient:
     ) -> T:
         """Produce a deterministic schema-validated response without any network call."""
         del system_prompt
+        if schema is PatchProposal:
+            return self._complete_patch_proposal(user_prompt, schema)
         if schema is not Finding:
             raise LLMClientError(
-                f"DeterministicHeuristicLLMClient only supports Finding, got {schema}."
+                f"DeterministicHeuristicLLMClient only supports Finding and PatchProposal, "
+                f"got {schema}."
             )
 
         category_match = _CATEGORY_RE.search(user_prompt)
@@ -216,6 +220,69 @@ class DeterministicHeuristicLLMClient:
             )
 
         return schema.model_validate(finding.model_dump())
+
+    def _complete_patch_proposal[T: BaseModel](self, user_prompt: str, schema: type[T]) -> T:
+        target_match = _TARGET_RE.search(user_prompt)
+        finding_match = re.search(r"^finding_id:\s*(\S+)", user_prompt, re.MULTILINE)
+        mitre_match = re.search(r"^mitre_attack_ids:\s*(\S*)", user_prompt, re.MULTILINE)
+        cve_match = re.search(r"^cve_ids:\s*(\S*)", user_prompt, re.MULTILINE)
+
+        target_id = target_match.group(1) if target_match else "hiveward-target-unknown"
+        finding_id = finding_match.group(1) if finding_match else "finding-unknown"
+        mitre_ids = mitre_match.group(1) if mitre_match else ""
+        cve_ids = cve_match.group(1) if cve_match else ""
+
+        if "T1110" in mitre_ids or "ssh" in target_id.lower():
+            proposal = PatchProposal(
+                proposal_id=f"prop-ssh-{uuid.uuid4().hex[:10]}",
+                finding_id=finding_id,
+                target_id=target_id,
+                tier=ActionTier.TIER1_SANDBOX,
+                rationale=(
+                    "Disable root login and password authentication while retaining "
+                    "key-based access for labops and enabling OpenSSH PerSourcePenalties."
+                ),
+                actions=[
+                    PatchAction(
+                        kind="sshd_harden_config",
+                        target_path="/etc/ssh/sshd_config",
+                        value="harden",
+                        parameters={
+                            "PermitRootLogin": "no",
+                            "PasswordAuthentication": "no",
+                            "MaxAuthTries": "3",
+                            "PerSourcePenalties": "yes",
+                        },
+                        description="Harden OpenSSH daemon configuration",
+                    )
+                ],
+                rollback_plan="Restore original /etc/ssh/sshd_config backup and reload sshd.",
+            )
+        elif "CVE-2021-41773" in cve_ids or "T1190" in mitre_ids or "web" in target_id.lower():
+            proposal = PatchProposal(
+                proposal_id=f"prop-web-{uuid.uuid4().hex[:10]}",
+                finding_id=finding_id,
+                target_id=target_id,
+                tier=ActionTier.TIER1_SANDBOX,
+                rationale=(
+                    "Restrict Apache root <Directory /> access to 'Require all denied' "
+                    "to block CVE-2021-41773 path traversal while keeping /health available."
+                ),
+                actions=[
+                    PatchAction(
+                        kind="apache_restrict_root_directory",
+                        target_path="/usr/local/apache2/conf/httpd.conf",
+                        value="Require all denied",
+                        parameters={"directive": "Require all denied"},
+                        description="Restrict Apache root directory access",
+                    )
+                ],
+                rollback_plan="Restore original httpd.conf backup and run apachectl -k graceful.",
+            )
+        else:
+            raise LLMClientError(f"No deterministic remediation template for target='{target_id}'.")
+
+        return schema.model_validate(proposal.model_dump())
 
 
 def build_llm_client(mode: str | None = None) -> LLMClient:

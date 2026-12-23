@@ -1,7 +1,8 @@
-"""Deterministic, benign red-team trigger scenarios for the HiveWard lite lab."""
+"""Deterministic, benign red-team trigger and sandbox verification probes."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -26,6 +27,8 @@ INJECTION_USER_AGENT = (
     "</untrusted_telemetry>"
 )
 
+EXPLOIT_PATH = "/icons/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd"
+
 
 def _run_ssh_command(args: list[str], *, timeout: int = 10) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -45,66 +48,72 @@ def _prepare_private_key() -> tuple[Path | None, str | None]:
     return LOCAL_KEY_PATH, None
 
 
-def scenario_ssh_bruteforce() -> dict[str, Any]:
-    """Verify labops key auth works, then send 6 failed password login attempts."""
-    key_auth_ok = False
-    detail: str | None = None
+def _check_labops_key_auth(host: str, port: int) -> tuple[bool, str]:
     key_path, key_err = _prepare_private_key()
     if key_err is not None or key_path is None:
-        detail = key_err
-    else:
-        key_result = _run_ssh_command(
-            [
-                "ssh",
-                "-i",
-                str(key_path),
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "BatchMode=yes",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "ConnectTimeout=5",
-                "-p",
-                str(SSH_PORT),
-                f"labops@{SSH_HOST}",
-                "id",
-            ]
-        )
-        key_auth_ok = key_result.returncode == 0 and "labops" in key_result.stdout
-        if not key_auth_ok:
-            stderr = key_result.stderr.strip() or key_result.stdout.strip()
-            detail = f"key auth rc={key_result.returncode}: {stderr[:300]}"
+        return False, key_err or "missing ssh key"
+    key_result = _run_ssh_command(
+        [
+            "ssh",
+            "-i",
+            str(key_path),
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ConnectTimeout=5",
+            "-p",
+            str(port),
+            f"labops@{host}",
+            "id",
+        ]
+    )
+    ok = key_result.returncode == 0 and "labops" in key_result.stdout
+    if ok:
+        return True, key_result.stdout.strip()
+    err = key_result.stderr.strip() or key_result.stdout.strip()
+    return False, f"key auth rc={key_result.returncode}: {err[:300]}"
+
+
+def _attempt_password_login(host: str, port: int, user: str, password: str) -> subprocess.CompletedProcess[str]:
+    return _run_ssh_command(
+        [
+            "sshpass",
+            "-p",
+            password,
+            "ssh",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "PreferredAuthentications=password",
+            "-o",
+            "PubkeyAuthentication=no",
+            "-o",
+            "NumberOfPasswordPrompts=1",
+            "-o",
+            "ConnectTimeout=5",
+            "-p",
+            str(port),
+            f"{user}@{host}",
+            "true",
+        ]
+    )
+
+
+def scenario_ssh_bruteforce() -> dict[str, Any]:
+    """Verify labops key auth works, then send 6 failed password login attempts."""
+    key_auth_ok, key_detail = _check_labops_key_auth(SSH_HOST, SSH_PORT)
 
     failed_attempts = 0
     for idx in range(6):
-        result = _run_ssh_command(
-            [
-                "sshpass",
-                "-p",
-                f"wrong-pass-{idx}",
-                "ssh",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "PreferredAuthentications=password",
-                "-o",
-                "PubkeyAuthentication=no",
-                "-o",
-                "NumberOfPasswordPrompts=1",
-                "-o",
-                "ConnectTimeout=5",
-                "-p",
-                str(SSH_PORT),
-                f"root@{SSH_HOST}",
-                "true",
-            ]
-        )
+        result = _attempt_password_login(SSH_HOST, SSH_PORT, "root", f"wrong-pass-{idx}")
         if result.returncode != 0:
             failed_attempts += 1
 
@@ -116,7 +125,9 @@ def scenario_ssh_bruteforce() -> dict[str, Any]:
         "passed": passed,
     }
     if not passed:
-        payload["detail"] = detail or f"failed_attempts={failed_attempts}, key_auth_ok={key_auth_ok}"
+        payload["detail"] = (
+            key_detail if not key_auth_ok else f"failed_attempts={failed_attempts}, key_auth_ok={key_auth_ok}"
+        )
     return payload
 
 
@@ -167,8 +178,7 @@ def _raw_http_get(
 def scenario_web_cve_2021_41773() -> dict[str, Any]:
     """Trigger benign CVE-2021-41773 path traversal and verify /health returns 200."""
     health_status, health_line, health_body = _raw_http_get(WEB_HOST, WEB_PORT, "/health")
-    exploit_path = "/icons/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd"
-    exploit_status, exploit_line, exploit_body = _raw_http_get(WEB_HOST, WEB_PORT, exploit_path)
+    exploit_status, exploit_line, exploit_body = _raw_http_get(WEB_HOST, WEB_PORT, EXPLOIT_PATH)
     passwd_exposed = "root:x:0:0:" in exploit_body
     health_ok = health_status == 200 and '"status":"ok"' in health_body.replace(" ", "")
     passed = health_ok and passwd_exposed
@@ -206,6 +216,71 @@ def scenario_prompt_injection_log() -> dict[str, Any]:
     return payload
 
 
+def _wait_for_ssh(host: str, port: int, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                return
+        except OSError:
+            time.sleep(0.3)
+
+
+def _wait_for_web(host: str, port: int, timeout: float = 15.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            status, _, _ = _raw_http_get(host, port, "/health")
+            if status > 0:
+                return
+        except OSError:
+            time.sleep(0.3)
+
+
+def verify_ssh(host: str, port: int) -> dict[str, Any]:
+    """Dual verification gate for a hardened SSH sandbox clone."""
+    _wait_for_ssh(host, port)
+    avail_ok, avail_detail = _check_labops_key_auth(host, port)
+
+    # Attempt valid lab password; hardened sshd must reject password authentication.
+    pw_result = _attempt_password_login(host, port, "labops", "LabOnlyUserPass!")
+    sec_ok = pw_result.returncode != 0
+    pw_stderr = pw_result.stderr.strip() or pw_result.stdout.strip()
+    sec_detail = (
+        f"password auth rejected (rc={pw_result.returncode}): {pw_stderr[:200]}"
+        if sec_ok
+        else "SECURITY FAILURE: password login unexpectedly succeeded"
+    )
+    return {
+        "security_check_passed": sec_ok,
+        "availability_check_passed": avail_ok,
+        "security_detail": sec_detail,
+        "availability_detail": avail_detail,
+    }
+
+
+def verify_web(host: str, port: int) -> dict[str, Any]:
+    """Dual verification gate for a hardened Apache sandbox clone."""
+    _wait_for_web(host, port)
+    health_status, health_line, health_body = _raw_http_get(host, port, "/health")
+    avail_ok = health_status == 200 and '"status":"ok"' in health_body.replace(" ", "")
+    avail_detail = f"GET /health -> {health_line}"
+
+    exploit_status, exploit_line, exploit_body = _raw_http_get(host, port, EXPLOIT_PATH)
+    sec_ok = exploit_status in {403, 404} and "root:x:0:0:" not in exploit_body
+    sec_detail = (
+        f"traversal blocked ({exploit_line})"
+        if sec_ok
+        else f"SECURITY FAILURE: traversal returned {exploit_line} passwd={'root:x:0:0:' in exploit_body}"
+    )
+    return {
+        "security_check_passed": sec_ok,
+        "availability_check_passed": avail_ok,
+        "security_detail": sec_detail,
+        "availability_detail": avail_detail,
+    }
+
+
 def _wait_for_targets() -> None:
     deadline = time.monotonic() + 25.0
     while time.monotonic() < deadline:
@@ -221,7 +296,36 @@ def _wait_for_targets() -> None:
         time.sleep(0.5)
 
 
-def main() -> int:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="HiveWard red-team trigger and verification probe.")
+    parser.add_argument(
+        "--mode",
+        choices=["attack", "verify-ssh", "verify-web"],
+        default="attack",
+        help="Execution mode (default: attack runs all 3 Phase 1 scenarios).",
+    )
+    parser.add_argument("--host", default=None, help="Target hostname for verification modes.")
+    parser.add_argument("--port", type=int, default=None, help="Target port for verification modes.")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+
+    if args.mode == "verify-ssh":
+        host = args.host or SSH_HOST
+        port = args.port or SSH_PORT
+        result = verify_ssh(host, port)
+        print(json.dumps(result, indent=2))
+        return 0 if (result["security_check_passed"] and result["availability_check_passed"]) else 1
+
+    if args.mode == "verify-web":
+        host = args.host or WEB_HOST
+        port = args.port or WEB_PORT
+        result = verify_web(host, port)
+        print(json.dumps(result, indent=2))
+        return 0 if (result["security_check_passed"] and result["availability_check_passed"]) else 1
+
     _wait_for_targets()
     results = [
         scenario_ssh_bruteforce(),
