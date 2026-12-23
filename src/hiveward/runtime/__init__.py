@@ -18,6 +18,7 @@ from hiveward.runtime.llm_client import (
     build_llm_client,
 )
 from hiveward.runtime.orchestrator import Orchestrator, PipelineResult
+from hiveward.runtime.remediator import RemediationDeniedError, Remediator
 from hiveward.runtime.sandbox import (
     SandboxConfig,
     SandboxRunner,
@@ -30,6 +31,7 @@ from hiveward.runtime.telemetry import (
     parse_apache_logs,
     parse_ssh_logs,
 )
+from hiveward.runtime.wazuh_mcp import WazuhMCPClient, normalize_wazuh_alerts
 
 __all__ = [
     "MANAGED_LABEL",
@@ -45,8 +47,11 @@ __all__ = [
     "OpenAICompatibleLLMClient",
     "Orchestrator",
     "PipelineResult",
+    "RemediationDeniedError",
+    "Remediator",
     "SandboxConfig",
     "SandboxRunner",
+    "WazuhMCPClient",
     "ZeroResidueDockerContext",
     "apply_apache_root_restriction",
     "apply_sshd_hardening",
@@ -55,6 +60,7 @@ __all__ = [
     "collect_container_telemetry",
     "compute_sha256",
     "compute_unified_diff",
+    "normalize_wazuh_alerts",
     "parse_apache_logs",
     "parse_ssh_logs",
     "snapshot_docker_state",

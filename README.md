@@ -1,20 +1,6 @@
 # HiveWard
 
-Autonomous multi-agent security monitoring, sandbox-verified patching/hardening, and SOC alerting platform.
-
-## Phase 0 Scope
-
-- Strict Pydantic v2 contracts (`src/hiveward/contracts/`)
-- Untrusted telemetry sanitizer & prompt-injection detector (`src/hiveward/policy/sanitizer.py`)
-- Allowlist remediation gatekeeper (`src/hiveward/policy/gatekeeper.py`)
-- Execution-isolated agent interfaces (`src/hiveward/agents/`)
-- Deterministic zero-residue Docker hygiene manager (`src/hiveward/runtime/docker_hygiene.py`)
-- Append-only JSONL audit logger & SHA-256 artifact manifest (`src/hiveward/runtime/audit.py`)
-- Structured JSON SOC alert dispatcher stub (`src/hiveward/soc/dispatcher.py`)
-- Typer CLI (`hiveward version`, `hiveward doctor`, `hiveward cleanup --verify`)
-- Ephemeral Docker shell wrapper (`scripts/ephemeral_run.sh`)
-
-> No LLM vendor SDKs or vulnerable lab Dockerfiles are included in Phase 0.
+Autonomous multi-agent security monitoring, clone-sandbox verified patching, human-approved live apply with SHA-256 rollback, and SOC alerting platform (`v0.1.0`).
 
 ## Quickstart
 
@@ -23,11 +9,18 @@ make setup
 make check
 ```
 
-Optional live Docker hygiene verification (when Docker daemon is running):
+## Live Ephemeral Lab Workflows
 
-```bash
-make test-docker-hygiene
-```
+All lab targets run on an internal Docker network (`internal: true`, zero published ports, `mem_limit: 256m`) and tear down to **exact 0 Docker residue** via `scripts/ephemeral_run.sh`:
+
+| Command | Purpose |
+| --- | --- |
+| `make check` | Runs `ruff check`, `ruff format --check`, `mypy --strict`, `bandit`, and unit tests |
+| `make lab-run` | Boots `lite` range, executes 3 red-team scenarios, collects sanitized telemetry |
+| `make lab-analyze` | Adds Monitor/Analyst triage, prompt-injection quarantine, and SOC alert cards |
+| `make lab-verify` | Adds `PatchSubagent` + clone-only `SandboxRunner` Dual Verification Gate |
+| `make lab-e2e` | Full lifecycle: attack → triage → sandbox verify → Markdown report → human approve/apply → SHA-256 rollback |
+| `make test-docker-hygiene` | Runs all `@pytest.mark.docker` integration tests |
 
 ## CLI
 
@@ -35,10 +28,26 @@ make test-docker-hygiene
 uv run hiveward version
 uv run hiveward doctor
 uv run hiveward cleanup --verify
+uv run hiveward collect-logs --audit-log artifacts/telemetry.jsonl
+uv run hiveward analyze --input artifacts/events.jsonl --output artifacts/alerts.json
+uv run hiveward verify-lab --input artifacts/events.jsonl --output artifacts/alerts.json
+uv run hiveward report --input artifacts/alerts.json --output artifacts/report.md
+uv run hiveward approve --alerts artifacts/alerts.json --alert-id <id> --approver <name> --reason <text> --backup-dir artifacts/backups
+uv run hiveward rollback --apply-record artifacts/backups/apply-record.json
 ```
 
-## Docs
+## Configuration
+
+Copy `.env.example` to `.env` to configure an OpenAI-compatible LLM backend (`HIVEWARD_LLM_MODE=llm`), SOC webhooks (`generic` / `slack` / `discord`), or the read-only Wazuh MCP adapter. By default HiveWard runs offline using `DeterministicHeuristicLLMClient`.
+
+## Scope & Limitations
+
+- Targets must carry the `hiveward-target-` prefix; `v0.1.0` targets isolated cyber ranges and staging environments, not direct production hosts.
+- Allowlisted remediation currently covers declarative config hardening (`sshd_harden_config`, `apache_restrict_root_directory`) rather than kernel or package upgrades.
+- Wazuh MCP integration is read-only (`wazuh:read`) and tested against realistic JSON alert fixtures.
+
+## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Threat Model](docs/threat-model.md)
-- [Lab Placeholder](lab/README.md)
+- [Lab Targets](lab/README.md)

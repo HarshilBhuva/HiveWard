@@ -1,5 +1,7 @@
-"""Remediation proposal and sandbox verification proof contracts."""
+"""Remediation proposal, sandbox verification proof, approval, and rollback contracts."""
 
+import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -74,3 +76,55 @@ class SandboxProof(BaseModel):
     sandbox_cleaned: bool = False
     config_diff: str = Field(default="", max_length=32_768)
     verified_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+def compute_proof_sha256(proof: SandboxProof) -> str:
+    """Compute a canonical JSON SHA-256 digest binding approvals to an exact SandboxProof."""
+    canonical = json.dumps(proof.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class ApprovalDecision(BaseModel):
+    """Explicit human approval record bound cryptographically to a verified SandboxProof."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    alert_id: str = Field(..., min_length=1, max_length=128)
+    proposal_id: str = Field(..., min_length=1, max_length=128)
+    approved: bool
+    approver: str = Field(..., min_length=1, max_length=128)
+    reason: str = Field(..., min_length=1, max_length=1_024)
+    sandbox_proof_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
+    decided_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+
+class ApplyRecord(BaseModel):
+    """Immutable audit record capturing a human-approved live apply and dual-gate check."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    alert_id: str = Field(..., min_length=1, max_length=128)
+    proposal_id: str = Field(..., min_length=1, max_length=128)
+    target_name: str = Field(..., min_length=1, max_length=128)
+    action_kind: AllowedActionKind
+    pre_apply_config_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
+    post_apply_config_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
+    backup_path: str = Field(..., min_length=1, max_length=1_024)
+    post_apply_security_passed: bool
+    post_apply_availability_passed: bool
+    applied: bool
+    auto_rolled_back: bool = False
+    detail: str = Field(default="", max_length=2_048)
+
+
+class RollbackRecord(BaseModel):
+    """Immutable audit record proving a target configuration was restored byte-for-byte."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    target_name: str = Field(..., min_length=1, max_length=128)
+    restored_config_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
+    matches_pre_apply: bool
+    availability_check_passed: bool
+    rolled_back: bool
+    detail: str = Field(default="", max_length=2_048)

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv and Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Run static checks, security scan, and unit tests
+        run: make check
+
+      - name: Validate ephemeral runner script
+        run: bash -n scripts/ephemeral_run.sh
+
+      - name: Validate lab Compose configuration
+        run: docker compose -f lab/docker-compose.yml --profile lite config -q

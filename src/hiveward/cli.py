@@ -9,7 +9,8 @@ import typer
 from docker.errors import DockerException
 
 from hiveward import __version__
-from hiveward.contracts.alerts import TelemetryEvent
+from hiveward.contracts.alerts import SocAlertCard, TelemetryEvent
+from hiveward.contracts.remediation import ApplyRecord, ApprovalDecision, compute_proof_sha256
 from hiveward.runtime.audit import AuditLogger
 from hiveward.runtime.docker_hygiene import (
     ZeroResidueDockerContext,
@@ -18,8 +19,9 @@ from hiveward.runtime.docker_hygiene import (
 )
 from hiveward.runtime.llm_client import build_llm_client
 from hiveward.runtime.orchestrator import Orchestrator
+from hiveward.runtime.remediator import RemediationDeniedError, Remediator
 from hiveward.runtime.telemetry import collect_container_telemetry
-from hiveward.soc.dispatcher import StructuredJsonDispatcher
+from hiveward.soc.dispatcher import StructuredJsonDispatcher, render_markdown_report
 
 app = typer.Typer(
     name="hiveward",
@@ -272,6 +274,132 @@ def verify_lab(
             f"{avail}"
         )
     typer.echo(f"\nwrote {len(alerts)} verified SOC alert card(s) to {output_path}")
+
+
+@app.command()
+def report(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", help="Path to JSON file containing SocAlertCard list."),
+    ],
+    output_path: Annotated[
+        Path,
+        typer.Option("--output", help="Path to write Markdown SOC case report."),
+    ],
+) -> None:
+    """Render an analyst-ready Markdown SOC case report from alerts JSON."""
+    if not input_path.is_file():
+        typer.echo(f"input file not found: {input_path}", err=True)
+        raise typer.Exit(code=1)
+    raw = json.loads(input_path.read_text(encoding="utf-8"))
+    cards = [SocAlertCard.model_validate(item) for item in raw]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(render_markdown_report(cards), encoding="utf-8")
+    typer.echo(f"wrote SOC case report ({len(cards)} card(s)) to {output_path}")
+
+
+@app.command()
+def approve(
+    alerts_path: Annotated[
+        Path,
+        typer.Option("--alerts", help="Path to JSON file containing verified SocAlertCard list."),
+    ],
+    alert_id: Annotated[
+        str,
+        typer.Option("--alert-id", help="Alert ID to approve and apply live."),
+    ],
+    approver: Annotated[
+        str,
+        typer.Option("--approver", help="Human operator name approving this action."),
+    ],
+    reason: Annotated[
+        str,
+        typer.Option("--reason", help="Explicit justification for live remediation."),
+    ],
+    backup_dir: Annotated[
+        Path,
+        typer.Option("--backup-dir", help="Directory to store pre-apply SHA-256 backups."),
+    ],
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional path to append JSONL audit records."),
+    ] = None,
+    record_out: Annotated[
+        Path | None,
+        typer.Option("--record-out", help="Optional path to write the ApplyRecord JSON."),
+    ] = None,
+) -> None:
+    """Validate human approval and apply a sandbox-verified patch to a live lab target."""
+    if not alerts_path.is_file():
+        typer.echo(f"alerts file not found: {alerts_path}", err=True)
+        raise typer.Exit(code=1)
+
+    raw = json.loads(alerts_path.read_text(encoding="utf-8"))
+    cards = [SocAlertCard.model_validate(item) for item in raw]
+    card = next((c for c in cards if c.alert_id == alert_id), None)
+    if card is None:
+        typer.echo(f"alert not found: {alert_id}", err=True)
+        raise typer.Exit(code=1)
+    if card.patch_proposal is None or card.sandbox_proof is None:
+        typer.echo(f"alert {alert_id} has no verified sandbox proof.", err=True)
+        raise typer.Exit(code=1)
+
+    decision = ApprovalDecision(
+        alert_id=card.alert_id,
+        proposal_id=card.patch_proposal.proposal_id,
+        approved=True,
+        approver=approver,
+        reason=reason,
+        sandbox_proof_sha256=compute_proof_sha256(card.sandbox_proof),
+    )
+    audit = AuditLogger(audit_log) if audit_log is not None else None
+    remediator = Remediator(audit_logger=audit)
+
+    try:
+        with ZeroResidueDockerContext() as hygiene:
+            apply_record = remediator.apply_approved_card(card, decision, backup_dir, hygiene)
+    except (RemediationDeniedError, DockerException, RuntimeError) as exc:
+        typer.echo(f"approve failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    out_file = record_out or (backup_dir / "apply-record.json")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text(apply_record.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    typer.echo(json.dumps(apply_record.model_dump(mode="json"), indent=2))
+    if not apply_record.applied:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def rollback(
+    apply_record_path: Annotated[
+        Path,
+        typer.Option("--apply-record", help="Path to ApplyRecord JSON created by approve."),
+    ],
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional path to append JSONL audit records."),
+    ] = None,
+) -> None:
+    """Restore a target's pre-apply backup and verify SHA-256 + service availability."""
+    if not apply_record_path.is_file():
+        typer.echo(f"apply record not found: {apply_record_path}", err=True)
+        raise typer.Exit(code=1)
+
+    apply_record = ApplyRecord.model_validate_json(apply_record_path.read_text(encoding="utf-8"))
+    audit = AuditLogger(audit_log) if audit_log is not None else None
+    remediator = Remediator(audit_logger=audit)
+
+    try:
+        with ZeroResidueDockerContext() as hygiene:
+            rb_record = remediator.rollback_target(apply_record, hygiene)
+    except (RemediationDeniedError, DockerException, FileNotFoundError) as exc:
+        typer.echo(f"rollback failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(json.dumps(rb_record.model_dump(mode="json"), indent=2))
+    if not rb_record.rolled_back:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

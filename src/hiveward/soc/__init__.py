@@ -5,6 +5,9 @@ from hiveward.soc.dispatcher import (
     SOCDispatcher,
     StructuredJsonDispatcher,
     WebhookDispatcher,
+    build_discord_payload,
+    build_slack_payload,
+    render_markdown_report,
 )
 
 __all__ = [
@@ -12,4 +15,7 @@ __all__ = [
     "SOCDispatcher",
     "StructuredJsonDispatcher",
     "WebhookDispatcher",
+    "build_discord_payload",
+    "build_slack_payload",
+    "render_markdown_report",
 ]

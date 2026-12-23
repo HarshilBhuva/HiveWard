@@ -1,39 +1,39 @@
 # HiveWard Threat Model
 
-This document captures the core security risks and Phase 0 controls for HiveWard.
+Core security risks and controls across Phases 0–4 (`v0.1.0`).
 
 ## 1. Indirect Prompt Injection via Logs
 
-- **Threat**: Attackers embed instructions inside application logs, HTTP headers, or error traces to hijack downstream LLM-based agents into suppressing alerts or proposing malicious patches.
+- **Threat**: Hostile payloads in HTTP `User-Agent`, SSH logs, or SIEM alerts attempt to trick LLM agents into dismissing real attacks or proposing unsafe patches.
 - **Mitigations**:
-  - `hiveward.policy.sanitizer` wraps every raw telemetry payload inside explicit `<untrusted_telemetry source="..." trust="untrusted">` boundary tags.
-  - Control characters and embedded closing boundary tags are neutralized.
-  - Common injection signatures (instruction overrides, role hijacking, boundary breakouts, `curl|sh` command smuggling, tool coercion) are flagged and attached to `TelemetryEvent.sanitization_flags`.
-  - Agents have zero direct execution capability (enforced by AST trust-boundary tests).
+  - `hiveward.policy.sanitizer` wraps every event in `<untrusted_telemetry source="..." trust="untrusted">`, strips control chars, neutralizes closing tags, and flags `PI-001`–`PI-005`.
+  - `hiveward.policy.quarantine` enforces a non-LLM invariant: any `PI-*`-flagged cluster is locked to at least `Severity.HIGH`, tagged `AML.T0051`, forced to `ActionTier.TIER2_HUMAN_APPROVAL`, and blocked from sandbox entry and live apply.
+  - `src/hiveward/agents/` is AST-verified to never import `docker`, `subprocess`, `os.system`, `httpx`, `urllib`, `requests`, or `socket`.
 
 ## 2. Container Escape & LAN Exposure
 
-- **Threat**: A compromised target container or misconfigured verification sandbox could escape to the host daemon or expose vulnerable services on the local network.
+- **Threat**: Vulnerable lab targets or sandbox clones could escape to the host or expose services on the LAN.
 - **Mitigations**:
-  - Default `SandboxConfig` specifies `network_disabled=True`, `read_only_root_fs=True`, bounded memory/CPU quotas, and execution timeouts.
-  - Gatekeeper blocks `--privileged`, `docker.sock`, `--pid=host`, and `--net=host`.
-  - Target names must begin with the `hiveward-target-` prefix.
-  - Future Phase 1 lab services must bind to loopback or isolated internal Docker networks only.
+  - `lab/docker-compose.yml` enforces `internal: true` on `hiveward_lab_internal`, zero published `ports:`, and `mem_limit: 256m` per container.
+  - Gatekeeper blocks `--privileged`, `docker.sock`, `--pid=host`, and `--net=host`, and restricts targets to the `hiveward-target-` prefix.
 
-## 3. Blast Radius & Residual Artifacts
+## 3. Unauthorized or Faulty Live Remediation
 
-- **Threat**: Autonomous actions or crashed runs could modify unrelated host containers/volumes, run arbitrary shell commands, or exhaust disk space on lightweight hosts.
+- **Threat**: An automated loop or stale approval modifies a live target or breaks availability.
 - **Mitigations**:
-  - `Gatekeeper` enforces strict action-kind allowlists (`update_package`, `write_config`, `apply_patch`, `restart_service`, `set_file_mode`) and rejects shell chaining, command substitution, path traversal, and `curl|sh`.
-  - `ActionTier` separates read-only (`TIER0_READ`), sandboxed (`TIER1_SANDBOX`), and human-approved (`TIER2_HUMAN_APPROVAL`) actions.
-  - `ZeroResidueDockerContext` snapshots host Docker state before each run, labels every managed object, installs `SIGINT`/`SIGTERM` handlers, deletes only managed/new artifacts on teardown, and raises `DockerResidueError` if post-run state differs from baseline.
-  - `scripts/ephemeral_run.sh` provides equivalent snapshot-and-verify guarantees for shell/compose runs.
-  - `hiveward cleanup --verify` recovers from hard `SIGKILL` terminations without touching unrelated host resources.
+  - Phase 3 `SandboxRunner` clones targets read-only and requires BOTH security re-test AND availability health checks (`Dual Verification Gate`) before producing `verified=True`.
+  - Phase 4 `Remediator` verifies `ApprovalDecision.approved=True`, `quarantine_enforced=False`, `remediation_status=="sandbox_verified"`, `compute_proof_sha256(proof)` match, and `Gatekeeper` allowlisting before touching any live container.
+  - Pre-apply configs are backed up with SHA-256 checksums; any syntax error, reload failure, or failed post-apply probe triggers **automatic rollback** to exact backup bytes.
 
-## 4. Rollback & Auditability
+## 4. Residual Artifacts & Auditability
 
-- **Threat**: A faulty patch could degrade a target service or lack forensic traceability.
+- **Threat**: Crashed runs leak Docker images/containers/volumes/networks or leave untraceable changes.
 - **Mitigations**:
-  - Every `PatchProposal` requires a non-empty `rollback_plan`.
-  - `SandboxProof` binds a verification result to the run ID and a SHA-256 diff digest.
-  - `hiveward.runtime.audit` provides append-only JSONL logging and SHA-256 `ArtifactManifest` generation.
+  - `ZeroResidueDockerContext` and `scripts/ephemeral_run.sh` snapshot pre-run state, tag managed resources with `hiveward.managed=true`, tear down only managed/new objects, and fail if post-run state differs from baseline.
+  - Every stage (triage, quarantine, sandbox proof, approval, backup, apply, rollback) writes to append-only JSONL `AuditLogger` with SHA-256 `ArtifactManifest` digests.
+
+## 5. Scope & Limitations (`v0.1.0`)
+
+- Remediation allowlist covers lab-scoped declarative config hardening (`sshd_harden_config`, `apache_restrict_root_directory`) rather than arbitrary OS/kernel package upgrades.
+- Targets must carry the `hiveward-target-` prefix; this release is scoped for isolated cyber ranges and staging environments, not direct production host mutation.
+- Wazuh MCP integration is read-only (`wazuh:read`) and verified via realistic alert fixtures; no heavy SIEM containers run in the `lite` profile.
