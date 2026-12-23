@@ -1,0 +1,85 @@
+name: hiveward-lab
+
+services:
+  hiveward-target-ssh:
+    profiles: ["lite"]
+    container_name: hiveward-target-ssh
+    build:
+      context: ./targets/ssh-weak
+      dockerfile: Dockerfile
+    mem_limit: 256m
+    networks:
+      - hiveward_lab_internal
+    volumes:
+      - hiveward_lab_keys:/run/hiveward-keys
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=target-ssh"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  hiveward-target-web:
+    profiles: ["lite"]
+    container_name: hiveward-target-web
+    build:
+      context: ./targets/web-cve
+      dockerfile: Dockerfile
+    mem_limit: 256m
+    networks:
+      - hiveward_lab_internal
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=target-web"
+    healthcheck:
+      test: ["CMD-SHELL", "grep -q ok /usr/local/apache2/htdocs/health.json"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  hiveward-redteam-runner:
+    profiles: ["lite"]
+    container_name: hiveward-redteam-runner
+    build:
+      context: ./redteam
+      dockerfile: Dockerfile
+    mem_limit: 256m
+    depends_on:
+      hiveward-target-ssh:
+        condition: service_healthy
+      hiveward-target-web:
+        condition: service_healthy
+    environment:
+      SSH_TARGET_HOST: hiveward-target-ssh
+      SSH_TARGET_PORT: "22"
+      SSH_KEY_PATH: /run/hiveward-keys/labops_ed25519
+      WEB_TARGET_HOST: hiveward-target-web
+      WEB_TARGET_PORT: "80"
+    volumes:
+      - hiveward_lab_keys:/run/hiveward-keys:ro
+    networks:
+      - hiveward_lab_internal
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=redteam-runner"
+    restart: "no"
+
+networks:
+  hiveward_lab_internal:
+    name: hiveward_lab_internal
+    driver: bridge
+    internal: true
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=lab-network"
+
+volumes:
+  hiveward_lab_keys:
+    name: hiveward_lab_keys
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=lab-keys"

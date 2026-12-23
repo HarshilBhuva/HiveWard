@@ -13,6 +13,11 @@ from hiveward.runtime.docker_hygiene import (
 )
 from hiveward.runtime.orchestrator import Orchestrator, PipelineResult
 from hiveward.runtime.sandbox import SandboxConfig, SandboxRunner
+from hiveward.runtime.telemetry import (
+    collect_container_telemetry,
+    parse_apache_logs,
+    parse_ssh_logs,
+)
 
 __all__ = [
     "MANAGED_LABEL",
@@ -29,6 +34,9 @@ __all__ = [
     "SandboxRunner",
     "ZeroResidueDockerContext",
     "cleanup_managed_resources",
+    "collect_container_telemetry",
     "compute_sha256",
+    "parse_apache_logs",
+    "parse_ssh_logs",
     "snapshot_docker_state",
 ]

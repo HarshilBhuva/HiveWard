@@ -1,4 +1,4 @@
-.PHONY: setup lint typecheck security test test-docker-hygiene check
+.PHONY: setup lint typecheck security test test-docker-hygiene lab-run check
 
 VENV_BIN := .venv/bin
 PYTHON := $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
@@ -22,5 +22,15 @@ test:
 
 test-docker-hygiene:
 	$(VENV_BIN)/pytest -m docker -v
+
+lab-run:
+	./scripts/ephemeral_run.sh bash -euo pipefail -c '\
+		OUT_DIR="$${HIVEWARD_LAB_OUT:-artifacts/lab-run}"; \
+		mkdir -p "$${OUT_DIR}"; \
+		docker compose -f lab/docker-compose.yml --profile lite build --no-cache; \
+		docker compose -f lab/docker-compose.yml --profile lite up -d hiveward-target-ssh hiveward-target-web; \
+		docker compose -f lab/docker-compose.yml --profile lite up --no-log-prefix --exit-code-from hiveward-redteam-runner hiveward-redteam-runner | tee "$${OUT_DIR}/scenarios.json"; \
+		$(VENV_BIN)/hiveward collect-logs --audit-log "$${OUT_DIR}/telemetry.jsonl" --run-id "lab-lite" > "$${OUT_DIR}/events.jsonl" \
+	'
 
 check: lint typecheck security test

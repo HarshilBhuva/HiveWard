@@ -1,16 +1,20 @@
 """Command-line interface for HiveWard."""
 
-from __future__ import annotations
+import json
+from pathlib import Path
+from typing import Annotated
 
 import docker
 import typer
 from docker.errors import DockerException
 
 from hiveward import __version__
+from hiveward.runtime.audit import AuditLogger
 from hiveward.runtime.docker_hygiene import (
     cleanup_managed_resources,
     snapshot_docker_state,
 )
+from hiveward.runtime.telemetry import collect_container_telemetry
 
 app = typer.Typer(
     name="hiveward",
@@ -79,6 +83,46 @@ def cleanup(
             typer.echo("verify: ok (0 hiveward.managed resources remaining)")
     except DockerException as exc:
         typer.echo(f"cleanup failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    finally:
+        client.close()
+
+
+@app.command(name="collect-logs")
+def collect_logs(
+    tail: Annotated[
+        int,
+        typer.Option("--tail", help="Maximum log lines to inspect per container."),
+    ] = 500,
+    audit_log: Annotated[
+        Path | None,
+        typer.Option(
+            "--audit-log",
+            help="Optional path to append collected TelemetryEvent records as JSONL.",
+        ),
+    ] = None,
+    run_id: Annotated[
+        str,
+        typer.Option("--run-id", help="Run identifier for audit records."),
+    ] = "manual",
+) -> None:
+    """Collect and sanitize telemetry from hiveward-target-* containers (read-only)."""
+    try:
+        client = docker.from_env()
+    except DockerException as exc:
+        typer.echo(f"docker: unavailable ({exc})", err=True)
+        raise typer.Exit(code=1) from exc
+
+    try:
+        events = collect_container_telemetry(client, tail=tail)
+        audit = AuditLogger(audit_log) if audit_log is not None else None
+        for event in events:
+            payload = event.model_dump(mode="json")
+            typer.echo(json.dumps(payload))
+            if audit is not None:
+                audit.append("telemetry_event", payload, run_id=run_id)
+    except DockerException as exc:
+        typer.echo(f"collect-logs failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
     finally:
         client.close()
