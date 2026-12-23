@@ -11,6 +11,12 @@ from hiveward.runtime.docker_hygiene import (
     cleanup_managed_resources,
     snapshot_docker_state,
 )
+from hiveward.runtime.llm_client import (
+    DeterministicHeuristicLLMClient,
+    LLMClientError,
+    OpenAICompatibleLLMClient,
+    build_llm_client,
+)
 from hiveward.runtime.orchestrator import Orchestrator, PipelineResult
 from hiveward.runtime.sandbox import SandboxConfig, SandboxRunner
 from hiveward.runtime.telemetry import (
@@ -26,13 +32,17 @@ __all__ = [
     "ArtifactEntry",
     "ArtifactManifest",
     "AuditLogger",
+    "DeterministicHeuristicLLMClient",
     "DockerResidueError",
     "DockerSnapshot",
+    "LLMClientError",
+    "OpenAICompatibleLLMClient",
     "Orchestrator",
     "PipelineResult",
     "SandboxConfig",
     "SandboxRunner",
     "ZeroResidueDockerContext",
+    "build_llm_client",
     "cleanup_managed_resources",
     "collect_container_telemetry",
     "compute_sha256",

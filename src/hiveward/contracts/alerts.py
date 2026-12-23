@@ -1,4 +1,4 @@
-"""Telemetry, finding, and SOC alerting contracts."""
+"""Telemetry, finding, cluster, and SOC alerting contracts."""
 
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -34,6 +34,19 @@ class TelemetryEvent(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class TelemetryCluster(BaseModel):
+    """Correlated candidate incident produced by MonitorSubagent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    cluster_id: str = Field(..., min_length=1, max_length=128)
+    category: str = Field(..., min_length=1, max_length=64)
+    target_id: str = Field(..., min_length=1, max_length=128)
+    events: list[TelemetryEvent] = Field(..., min_length=1)
+    has_injection_flags: bool = False
+    flag_ids: list[str] = Field(default_factory=list)
+
+
 class Finding(BaseModel):
     """Structured security finding produced by the analyst stage."""
 
@@ -46,12 +59,18 @@ class Finding(BaseModel):
     target_id: str = Field(..., min_length=1, max_length=128)
     evidence_event_ids: list[str] = Field(default_factory=list)
     rule_references: list[str] = Field(default_factory=list)
+    mitre_attack_ids: list[str] = Field(default_factory=list)
+    cve_ids: list[str] = Field(default_factory=list)
+    evidence_summary: str = Field(default="", max_length=4_096)
+    recommended_action_tier: ActionTier = ActionTier.TIER1_SANDBOX
+    quarantine_enforced: bool = False
+    quarantine_notes: list[str] = Field(default_factory=list)
     confidence: float = Field(..., ge=0.0, le=1.0)
     detected_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
 class SocAlertCard(BaseModel):
-    """Human-readable, structured SOC alert card dispatched after verification."""
+    """Human-readable, structured SOC alert card dispatched after analysis/verification."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -61,4 +80,9 @@ class SocAlertCard(BaseModel):
     summary: str = Field(..., min_length=1, max_length=2_048)
     verification_status: str = Field(default="pending", min_length=1, max_length=64)
     artifact_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    mitre_attack_ids: list[str] = Field(default_factory=list)
+    cve_ids: list[str] = Field(default_factory=list)
+    quarantine_enforced: bool = False
+    evidence_excerpts: list[str] = Field(default_factory=list)
+    timeline: list[str] = Field(default_factory=list)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

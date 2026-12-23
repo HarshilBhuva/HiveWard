@@ -9,12 +9,16 @@ import typer
 from docker.errors import DockerException
 
 from hiveward import __version__
+from hiveward.contracts.alerts import TelemetryEvent
 from hiveward.runtime.audit import AuditLogger
 from hiveward.runtime.docker_hygiene import (
     cleanup_managed_resources,
     snapshot_docker_state,
 )
+from hiveward.runtime.llm_client import build_llm_client
+from hiveward.runtime.orchestrator import Orchestrator
 from hiveward.runtime.telemetry import collect_container_telemetry
+from hiveward.soc.dispatcher import StructuredJsonDispatcher
 
 app = typer.Typer(
     name="hiveward",
@@ -126,6 +130,66 @@ def collect_logs(
         raise typer.Exit(code=1) from exc
     finally:
         client.close()
+
+
+@app.command()
+def analyze(
+    input_path: Annotated[
+        Path,
+        typer.Option("--input", help="Path to JSONL file of TelemetryEvent records."),
+    ],
+    output_path: Annotated[
+        Path,
+        typer.Option("--output", help="Path to write dispatched SocAlertCard JSON/JSONL output."),
+    ],
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional path to append JSONL orchestrator audit logs."),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="LLM backend mode: heuristic or llm."),
+    ] = "heuristic",
+    run_id: Annotated[
+        str,
+        typer.Option("--run-id", help="Run identifier for audit logs and manifest."),
+    ] = "analyze-local",
+) -> None:
+    """Run Monitor -> Analyst -> Quarantine -> SOC alerting over collected telemetry."""
+    if not input_path.is_file():
+        typer.echo(f"input file not found: {input_path}", err=True)
+        raise typer.Exit(code=1)
+
+    events: list[TelemetryEvent] = []
+    for raw_line in input_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+        events.append(TelemetryEvent.model_validate_json(stripped))
+
+    llm_client = build_llm_client(mode=mode)
+    dispatcher = StructuredJsonDispatcher(output_path=output_path)
+    audit = AuditLogger(audit_log) if audit_log is not None else None
+    orchestrator = Orchestrator(
+        llm_client=llm_client,
+        dispatcher=dispatcher,
+        audit_logger=audit,
+    )
+    alerts = orchestrator.run_triage_sync(events, run_id=run_id)
+
+    typer.echo(f"{'SEVERITY':<10} {'TIER':<22} {'QUAR':<6} {'ATTACK/CVE':<26} {'TARGET':<22} TITLE")
+    for alert in alerts:
+        ids = ",".join(alert.mitre_attack_ids + alert.cve_ids) or "-"
+        quar = "YES" if alert.quarantine_enforced else "no"
+        typer.echo(
+            f"{alert.finding.severity.value.upper():<10} "
+            f"{alert.recommended_tier.value:<22} "
+            f"{quar:<6} "
+            f"{ids:<26} "
+            f"{alert.finding.target_id:<22} "
+            f"{alert.finding.title}"
+        )
+    typer.echo(f"\nwrote {len(alerts)} SOC alert card(s) to {output_path}")
 
 
 if __name__ == "__main__":
