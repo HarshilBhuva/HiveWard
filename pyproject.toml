@@ -1,0 +1,103 @@
+[project]
+name = "hiveward"
+version = "0.1.0"
+description = "Autonomous multi-agent security monitoring, sandbox-verified patching, and SOC alerting platform"
+readme = "README.md"
+authors = [
+    { name = "Harshil Bhuva", email = "170815086+HarshilBhuva@users.noreply.github.com" },
+]
+requires-python = ">=3.13"
+dependencies = [
+    "docker>=7.1.0",
+    "pydantic>=2.10.0",
+    "pyyaml>=6.0.2",
+    "structlog>=24.4.0",
+    "typer>=0.15.0",
+]
+
+[project.scripts]
+hiveward = "hiveward.cli:app"
+
+[dependency-groups]
+dev = [
+    "bandit>=1.8.0",
+    "mypy>=1.14.0",
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+    "types-docker>=7.1.0",
+    "types-pyyaml>=6.0.12",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "N",
+    "UP",
+    "B",
+    "C4",
+    "SIM",
+    "TCH",
+    "RUF",
+    "S",
+]
+ignore = [
+    "S101",  # assert used in invariants and pytest tests
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101", "S108", "S603", "S607"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+check_untyped_defs = true
+no_implicit_reexport = true
+mypy_path = "src"
+packages = ["hiveward"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["tests.*"]
+disallow_untyped_defs = true
+disallow_untyped_calls = false
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[tool.bandit]
+targets = ["src"]
+exclude_dirs = ["tests", ".venv"]
+skips = ["B101"]  # assert used for internal invariants
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra -q --strict-markers"
+markers = [
+    "docker: tests that require a live Docker daemon and verify zero-residue teardown",
+]
