@@ -1,4 +1,4 @@
-"""Unit tests for strict Pydantic v2 contracts."""
+"""Unit tests for strict Pydantic v2 contracts and the 5 safe primitives."""
 
 from __future__ import annotations
 
@@ -7,13 +7,19 @@ from pydantic import ValidationError
 
 from hiveward.contracts import (
     ActionTier,
+    ConfigReplaceAction,
+    DiscoveredConfig,
+    FilePermissionsAction,
     Finding,
-    PatchAction,
+    PackageUpgradeAction,
     PatchProposal,
     PolicyDecision,
     SandboxProof,
+    ServiceReloadAction,
     Severity,
     SocAlertCard,
+    SysctlSetAction,
+    TargetProfile,
     TelemetryEvent,
 )
 
@@ -70,23 +76,47 @@ def test_finding_and_soc_alert_card_roundtrip() -> None:
         )
 
 
-def test_patch_proposal_and_sandbox_proof_validation() -> None:
-    action = PatchAction(
-        kind="update_package",
-        target_path="system/packages",
-        value="openssl=3.0.15",
-        description="Upgrade openssl",
-    )
+def test_five_primitives_and_proposal_validation() -> None:
     proposal = PatchProposal(
         proposal_id="prop-1",
         finding_id="f-1",
         target_id="hiveward-target-web",
         tier=ActionTier.TIER1_SANDBOX,
-        rationale="Mitigate CVE",
-        actions=[action],
-        rollback_plan="Revert container image tag.",
+        rationale="Apply defense-in-depth hardening",
+        actions=[
+            ConfigReplaceAction(
+                path="/etc/ssh/sshd_config",
+                search_block="PermitRootLogin yes",
+                replace_block="PermitRootLogin no",
+                validator="sshd",
+                description="Disable root login",
+            ),
+            PackageUpgradeAction(
+                manager="apk",
+                packages=["openssl"],
+                description="Upgrade openssl",
+            ),
+            FilePermissionsAction(
+                path="/etc/ssh/sshd_config",
+                mode="0600",
+                owner="root:root",
+                description="Restrict config mode",
+            ),
+            SysctlSetAction(
+                key="net.ipv4.conf.all.rp_filter",
+                value="1",
+                description="Enable rp_filter",
+            ),
+            ServiceReloadAction(
+                service="sshd",
+                strategy="hup",
+                description="Reload sshd",
+            ),
+        ],
+        rollback_plan="Restore backup.",
     )
-    assert proposal.actions[0].kind == "update_package"
+    restored = PatchProposal.model_validate_json(proposal.model_dump_json())
+    assert len(restored.actions) == 5
 
     with pytest.raises(ValidationError):
         PatchProposal(
@@ -103,7 +133,7 @@ def test_patch_proposal_and_sandbox_proof_validation() -> None:
         proposal_id="prop-1",
         run_id="run-123",
         passed=True,
-        checks_run=["smoke", "version"],
+        checks_run=["generic_security_gate", "auto_availability_gate"],
         diff_sha256=SAMPLE_SHA256,
     )
     assert proof.passed is True
@@ -118,7 +148,24 @@ def test_patch_proposal_and_sandbox_proof_validation() -> None:
         )
 
 
-def test_policy_decision_forbids_extra_fields() -> None:
+def test_target_profile_and_policy_decision_forbid_extra_fields() -> None:
+    profile = TargetProfile(
+        target_id="hiveward-target-ssh",
+        os_id="alpine",
+        os_version="3.21",
+        package_manager="apk",
+        listening_tcp_ports=[22],
+        processes=["sshd"],
+        discovered_configs=[
+            DiscoveredConfig(
+                path="/etc/ssh/sshd_config",
+                sha256=SAMPLE_SHA256,
+                excerpt="PermitRootLogin yes",
+            )
+        ],
+    )
+    assert profile.listening_tcp_ports == [22]
+
     with pytest.raises(ValidationError):
         PolicyDecision(
             allowed=True,

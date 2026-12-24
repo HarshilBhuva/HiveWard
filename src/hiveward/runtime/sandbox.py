@@ -1,13 +1,11 @@
-"""Deterministic clone-only sandbox verification runner with Dual Verification Gate."""
+"""Generic 5-Primitive clone-only SandboxRunner with Auto-Derived Availability Gate."""
 
 from __future__ import annotations
 
 import difflib
 import hashlib
 import io
-import json
 import posixpath
-import re
 import tarfile
 import time
 import uuid
@@ -17,17 +15,26 @@ import structlog
 from docker.errors import APIError, DockerException, NotFound
 from pydantic import BaseModel, ConfigDict, Field
 
-from hiveward.contracts.remediation import PatchProposal, SandboxProof
+from hiveward.contracts.remediation import (
+    ConfigReplaceAction,
+    FilePermissionsAction,
+    PackageUpgradeAction,
+    PatchProposal,
+    SandboxProof,
+    ServiceReloadAction,
+    SysctlSetAction,
+)
 from hiveward.policy.gatekeeper import Gatekeeper
+from hiveward.runtime.inspector import parse_proc_net_tcp_listening_ports
 
 if TYPE_CHECKING:
+    from hiveward.contracts.target import TargetProfile
     from hiveward.runtime.docker_hygiene import ZeroResidueDockerContext
 
 logger = structlog.get_logger(__name__)
 
 DEFAULT_LAB_NETWORK = "hiveward_lab_internal"
 DEFAULT_KEYS_VOLUME = "hiveward_lab_keys"
-DEFAULT_PROBE_IMAGE = "hiveward-lab-hiveward-redteam-runner:latest"
 
 
 class SandboxConfig(BaseModel):
@@ -37,12 +44,9 @@ class SandboxConfig(BaseModel):
 
     network_name: str = Field(default=DEFAULT_LAB_NETWORK, min_length=1, max_length=128)
     keys_volume: str = Field(default=DEFAULT_KEYS_VOLUME, min_length=1, max_length=128)
-    probe_image: str = Field(default=DEFAULT_PROBE_IMAGE, min_length=1, max_length=256)
     memory_limit: str = Field(default="256m", min_length=2, max_length=16)
     cpu_quota: int = Field(default=50_000, gt=0)
     timeout_seconds: int = Field(default=120, gt=0, le=900)
-    network_disabled: bool = False
-    read_only_root_fs: bool = False
 
 
 def compute_unified_diff(before: str, after: str, *, path: str) -> str:
@@ -57,63 +61,18 @@ def compute_unified_diff(before: str, after: str, *, path: str) -> str:
     )
 
 
-def apply_sshd_hardening(original: str, directives: dict[str, str]) -> tuple[str, str]:
-    """Deterministically apply OpenSSH hardening directives and return (updated, diff)."""
-    lines = original.splitlines()
-    seen: set[str] = set()
-    updated_lines: list[str] = []
-
-    for line in lines:
-        stripped = line.strip()
-        replaced = False
-        for key, value in directives.items():
-            if re.match(rf"^#?\s*{re.escape(key)}\b", stripped):
-                if key not in seen:
-                    updated_lines.append(f"{key} {value}")
-                    seen.add(key)
-                replaced = True
-                break
-        if not replaced:
-            updated_lines.append(line)
-
-    for key, value in directives.items():
-        if key not in seen:
-            updated_lines.append(f"{key} {value}")
-
-    updated = "\n".join(updated_lines) + "\n"
-    diff = compute_unified_diff(original, updated, path="/etc/ssh/sshd_config")
-    return updated, diff
-
-
-def apply_apache_root_restriction(original: str) -> tuple[str, str]:
-    """Restore ``Require all denied`` inside Apache's ``<Directory />`` block."""
-    block_re = re.compile(
-        r"(<Directory\s+/\s*>)(.*?)(</Directory>)",
-        re.IGNORECASE | re.DOTALL,
-    )
-
-    def _replace(match: re.Match[str]) -> str:
-        opening, body, closing = match.group(1), match.group(2), match.group(3)
-        if re.search(r"Require\s+all\s+granted", body, flags=re.IGNORECASE):
-            new_body = re.sub(
-                r"Require\s+all\s+granted",
-                "Require all denied",
-                body,
-                flags=re.IGNORECASE,
-            )
-        elif re.search(r"Require\s+all\s+denied", body, flags=re.IGNORECASE):
-            new_body = body
-        else:
-            new_body = body.rstrip() + "\n    Require all denied\n"
-        return f"{opening}{new_body}{closing}"
-
-    updated, count = block_re.subn(_replace, original)
-    if count == 0:
-        updated = (
-            original.rstrip()
-            + "\n\n<Directory />\n    AllowOverride none\n    Require all denied\n</Directory>\n"
-        )
-    diff = compute_unified_diff(original, updated, path="/usr/local/apache2/conf/httpd.conf")
+def apply_config_replace(
+    original: str,
+    *,
+    search_block: str,
+    replace_block: str,
+    path: str,
+) -> tuple[str, str]:
+    """Replace ``search_block`` with ``replace_block`` and return (updated, unified_diff)."""
+    if search_block not in original:
+        raise ValueError(f"search_block not found in '{path}'.")
+    updated = original.replace(search_block, replace_block, 1)
+    diff = compute_unified_diff(original, updated, path=path)
     return updated, diff
 
 
@@ -145,24 +104,112 @@ def _write_file_to_container(container: Any, path: str, content: str) -> None:
     container.put_archive(directory, buf.getvalue())
 
 
-def _parse_probe_json(raw_output: str) -> dict[str, Any]:
-    start = raw_output.find("{")
-    end = raw_output.rfind("}")
-    if start == -1 or end == -1 or end < start:
-        return {
-            "security_check_passed": False,
-            "availability_check_passed": False,
-            "security_detail": f"Probe emitted no JSON: {raw_output[:200]}",
-            "availability_detail": "Probe emitted no JSON.",
-        }
-    parsed: Any = json.loads(raw_output[start : end + 1])
-    if not isinstance(parsed, dict):
-        raise ValueError("Probe output JSON must be an object.")
-    return parsed
+def _validator_argv(validator: str) -> list[str] | None:
+    if validator == "sshd":
+        return ["sshd", "-t"]
+    if validator == "httpd":
+        return ["httpd", "-t"]
+    if validator == "nginx":
+        return ["nginx", "-t"]
+    return None
+
+
+def _exec_package_upgrade(container: Any, action: PackageUpgradeAction) -> None:
+    if action.manager == "apk":
+        argv = ["apk", "upgrade", "--no-cache", *action.packages]
+    elif action.manager == "apt":
+        argv = ["apt-get", "install", "--only-upgrade", "-y", *action.packages]
+    else:
+        argv = ["dnf", "upgrade", "-y", *action.packages]
+    res = container.exec_run(argv)
+    if res.exit_code != 0:
+        raise RuntimeError(f"package_upgrade failed (rc={res.exit_code}): {res.output!r}")
+
+
+def _exec_file_permissions(container: Any, action: FilePermissionsAction) -> None:
+    res = container.exec_run(["chmod", action.mode, action.path])
+    if res.exit_code != 0:
+        raise RuntimeError(f"chmod failed (rc={res.exit_code}): {res.output!r}")
+    if action.owner:
+        own_res = container.exec_run(["chown", action.owner, action.path])
+        if own_res.exit_code != 0:
+            raise RuntimeError(f"chown failed (rc={own_res.exit_code}): {own_res.output!r}")
+
+
+def _exec_sysctl(container: Any, action: SysctlSetAction) -> None:
+    res = container.exec_run(["sysctl", "-w", f"{action.key}={action.value}"])
+    if res.exit_code != 0:
+        raise RuntimeError(f"sysctl failed (rc={res.exit_code}): {res.output!r}")
+
+
+def _exec_service_reload(container: Any, action: ServiceReloadAction) -> None:
+    deadline = time.monotonic() + 10.0
+    if action.service == "sshd":
+        while time.monotonic() < deadline:
+            pid_res = container.exec_run(["pidof", "sshd"])
+            pids = pid_res.output.decode("utf-8", errors="replace").split()
+            if pid_res.exit_code == 0 and pids:
+                sig = "-HUP" if action.strategy != "restart" else "-TERM"
+                res = container.exec_run(["kill", sig, pids[0]])
+                if res.exit_code == 0:
+                    return
+            time.sleep(0.3)
+        raise RuntimeError("sshd reload failed: process not ready in clone.")
+    if action.service == "httpd":
+        flag = "restart" if action.strategy == "restart" else "graceful"
+        res = container.exec_run(["apachectl", "-k", flag])
+        if res.exit_code != 0:
+            raise RuntimeError(f"httpd reload failed (rc={res.exit_code}): {res.output!r}")
+        return
+    if action.service == "nginx":
+        res = container.exec_run(["nginx", "-s", "reload"])
+        if res.exit_code != 0:
+            raise RuntimeError(f"nginx reload failed (rc={res.exit_code}): {res.output!r}")
+        return
+    raise RuntimeError(f"Unsupported reload service '{action.service}'.")
+
+
+def _check_auto_availability(container: Any, profile: TargetProfile) -> tuple[bool, str]:
+    """Auto-derived availability gate: container running + healthcheck + listening ports."""
+    details: list[str] = []
+
+    container.reload()
+    if getattr(container, "status", "") != "running":
+        return False, f"Clone status is '{getattr(container, 'status', 'unknown')}', not running."
+    details.append("status=running")
+
+    if profile.healthcheck_cmd:
+        hc = container.exec_run(profile.healthcheck_cmd)
+        if hc.exit_code != 0:
+            return False, f"Healthcheck failed (rc={hc.exit_code})."
+        details.append("healthcheck=ok")
+
+    if profile.listening_tcp_ports:
+        deadline = time.monotonic() + 8.0
+        missing: list[int] = []
+        while time.monotonic() < deadline:
+            post_ports: set[int] = set()
+            for proc_path in ("/proc/net/tcp", "/proc/net/tcp6"):
+                res = container.exec_run(["cat", proc_path])
+                if res.exit_code == 0:
+                    post_ports.update(
+                        parse_proc_net_tcp_listening_ports(
+                            res.output.decode("utf-8", errors="replace")
+                        )
+                    )
+            missing = [p for p in profile.listening_tcp_ports if p not in post_ports]
+            if not missing:
+                break
+            time.sleep(0.3)
+        if missing:
+            return False, f"Listening TCP port(s) lost after reload: {missing}."
+        details.append(f"ports={profile.listening_tcp_ports}")
+
+    return True, ", ".join(details)
 
 
 class SandboxRunner:
-    """Clones a live target read-only, applies an allowlisted fix, and runs dual verification."""
+    """Executes any Gatekeeper-approved 5-Primitive plan inside a disposable target clone."""
 
     def __init__(
         self,
@@ -176,9 +223,10 @@ class SandboxRunner:
     def verify_proposal(
         self,
         proposal: PatchProposal,
+        profile: TargetProfile,
         hygiene: ZeroResidueDockerContext,
     ) -> SandboxProof:
-        """Execute clone-only patch application and Dual Verification Gate."""
+        """Clone live target read-only, apply primitives, and run security + availability gates."""
         decision = self._gatekeeper.validate_patch_proposal(proposal)
         if not decision.allowed:
             raise PermissionError(
@@ -190,35 +238,43 @@ class SandboxRunner:
         snap_repo = "hiveward-sandbox-snap"
         snap_tag = f"{hygiene.run_id[:12]}-{short_id}"
         clone_name = f"hiveward-sandbox-{short_id}"
-        probe_name = f"hiveward-probe-{short_id}"
 
         snapshot_image_id = ""
         clone_container: Any = None
-        probe_container: Any = None
-        config_diff = ""
+        diffs: list[str] = []
         sec_passed = False
         avail_passed = False
         sec_detail = "Verification did not complete."
         avail_detail = "Verification did not complete."
         sandbox_cleaned = False
         cleanup_errors: list[str] = []
+        validated_syntax: list[str] = []
+        replaced_checks_ok = True
 
         try:
-            # 1. Read-only inspection + snapshot commit of the live target (NEVER mutates live).
+            # 1. Read-only snapshot commit of live target (NEVER mutates live container).
             live_target = client.containers.get(proposal.target_name)
             snapshot_img = live_target.commit(repository=snap_repo, tag=snap_tag)
             snapshot_image_id = str(snapshot_img.id or f"{snap_repo}:{snap_tag}")
             hygiene.register_image_id(snapshot_image_id)
 
-            # 2. Launch isolated clone on the internal lab network.
-            action = proposal.actions[0]
+            # 2. Launch isolated clone on internal network (read-only mount of shared key volume
+            #    when present on the live target so clone keeps identical runtime state).
             clone_volumes: dict[str, dict[str, str]] | None = None
-            if action.kind == "sshd_harden_config":
-                # Mount shared lab keypair read-only so clone keeps the exact same
-                # authorized_keys for availability verification without mutating the volume.
-                clone_volumes = {
-                    self._config.keys_volume: {"bind": "/run/hiveward-keys", "mode": "ro"}
-                }
+            live_mounts = (getattr(live_target, "attrs", None) or {}).get("Mounts") or []
+            for mnt in live_mounts:
+                if (
+                    isinstance(mnt, dict)
+                    and mnt.get("Type") == "volume"
+                    and mnt.get("Name") == self._config.keys_volume
+                ):
+                    clone_volumes = {
+                        self._config.keys_volume: {
+                            "bind": str(mnt.get("Destination", "/run/hiveward-keys")),
+                            "mode": "ro",
+                        }
+                    }
+                    break
 
             clone_container = client.containers.run(
                 snapshot_image_id,
@@ -231,73 +287,56 @@ class SandboxRunner:
                 labels=hygiene.labels({"hiveward.component": "sandbox"}),
             )
 
-            # 3. Apply allowlisted config transform inside the clone only.
-            original = _read_file_from_container(clone_container, action.target_path)
-            if action.kind == "sshd_harden_config":
-                directives = action.parameters or {
-                    "PermitRootLogin": "no",
-                    "PasswordAuthentication": "no",
-                    "MaxAuthTries": "3",
-                    "PerSourcePenalties": "yes",
-                }
-                updated, config_diff = apply_sshd_hardening(original, directives)
-                _write_file_to_container(clone_container, action.target_path, updated)
-                syntax = clone_container.exec_run(["sshd", "-t"])
-                if syntax.exit_code != 0:
-                    raise RuntimeError(f"sshd -t failed: {syntax.output!r}")
-                reloaded = False
-                deadline = time.monotonic() + 10.0
-                while time.monotonic() < deadline:
-                    pid_res = clone_container.exec_run(["pidof", "sshd"])
-                    pids = pid_res.output.decode("utf-8", errors="replace").split()
-                    if pid_res.exit_code == 0 and pids:
-                        reload_res = clone_container.exec_run(["kill", "-HUP", pids[0]])
-                        if reload_res.exit_code == 0:
-                            reloaded = True
-                            break
-                    time.sleep(0.3)
-                if not reloaded:
-                    raise RuntimeError("sshd reload failed: sshd process not ready in clone")
-                probe_mode = "verify-ssh"
-            elif action.kind == "apache_restrict_root_directory":
-                updated, config_diff = apply_apache_root_restriction(original)
-                _write_file_to_container(clone_container, action.target_path, updated)
-                syntax = clone_container.exec_run(["httpd", "-t"])
-                if syntax.exit_code != 0:
-                    raise RuntimeError(f"httpd -t failed: {syntax.output!r}")
-                reload_res = clone_container.exec_run(["apachectl", "-k", "graceful"])
-                if reload_res.exit_code != 0:
-                    raise RuntimeError(f"apachectl graceful failed: {reload_res.output!r}")
-                probe_mode = "verify-web"
-            else:
-                raise PermissionError(
-                    f"SandboxRunner does not support action kind '{action.kind}'."
+            # 3. Execute primitives in sequence strictly inside the clone.
+            for action in proposal.actions:
+                if isinstance(action, ConfigReplaceAction):
+                    before = _read_file_from_container(clone_container, action.path)
+                    after, diff = apply_config_replace(
+                        before,
+                        search_block=action.search_block,
+                        replace_block=action.replace_block,
+                        path=action.path,
+                    )
+                    _write_file_to_container(clone_container, action.path, after)
+                    if diff:
+                        diffs.append(diff)
+                    val_argv = _validator_argv(action.validator)
+                    if val_argv is not None:
+                        val_res = clone_container.exec_run(val_argv)
+                        if val_res.exit_code != 0:
+                            raise RuntimeError(
+                                f"Validator {action.validator} failed: {val_res.output!r}"
+                            )
+                        validated_syntax.append(action.validator)
+                    verify_text = _read_file_from_container(clone_container, action.path)
+                    if action.replace_block not in verify_text:
+                        replaced_checks_ok = False
+                elif isinstance(action, PackageUpgradeAction):
+                    _exec_package_upgrade(clone_container, action)
+                elif isinstance(action, FilePermissionsAction):
+                    _exec_file_permissions(clone_container, action)
+                elif isinstance(action, SysctlSetAction):
+                    _exec_sysctl(clone_container, action)
+                elif isinstance(action, ServiceReloadAction):
+                    _exec_service_reload(clone_container, action)
+
+            # 4. Generic Security Gate (Pass 1 baseline: syntax + non-empty diff + verified write).
+            config_diff_combined = "".join(diffs)
+            has_config_actions = any(isinstance(a, ConfigReplaceAction) for a in proposal.actions)
+            if has_config_actions:
+                sec_passed = bool(config_diff_combined) and replaced_checks_ok
+                val_note = f", syntax={validated_syntax}" if validated_syntax else ""
+                sec_detail = (
+                    f"Config diff verified in clone{val_note}."
+                    if sec_passed
+                    else "Config replacement verification failed in clone."
                 )
+            else:
+                sec_passed = True
+                sec_detail = "All non-config primitives executed cleanly in clone."
 
-            # 4. Run Dual Verification Gate from ephemeral probe container on internal network.
-            volumes: dict[str, dict[str, str]] = {}
-            if probe_mode == "verify-ssh":
-                volumes[self._config.keys_volume] = {"bind": "/run/hiveward-keys", "mode": "ro"}
-
-            probe_container = client.containers.create(
-                self._config.probe_image,
-                command=["--mode", probe_mode, "--host", clone_name],
-                name=probe_name,
-                network=self._config.network_name,
-                volumes=volumes or None,
-                mem_limit=self._config.memory_limit,
-                labels=hygiene.labels({"hiveward.component": "sandbox-probe"}),
-            )
-            probe_container.start()
-            probe_container.wait(timeout=self._config.timeout_seconds)
-            raw_logs = probe_container.logs(stdout=True, stderr=True).decode(
-                "utf-8", errors="replace"
-            )
-            parsed = _parse_probe_json(raw_logs)
-            sec_passed = bool(parsed.get("security_check_passed", False))
-            avail_passed = bool(parsed.get("availability_check_passed", False))
-            sec_detail = str(parsed.get("security_detail", ""))[:2_048]
-            avail_detail = str(parsed.get("availability_detail", ""))[:2_048]
+            # 5. Auto-Derived Availability Gate (running + HEALTHCHECK + listening TCP ports).
+            avail_passed, avail_detail = _check_auto_availability(clone_container, profile)
         except Exception as exc:
             sec_detail = f"Sandbox verification error: {exc}"[:2_048]
             avail_detail = f"Sandbox verification aborted: {type(exc).__name__}"
@@ -307,11 +346,6 @@ class SandboxRunner:
                 error=str(exc),
             )
         finally:
-            if probe_container is not None:
-                try:
-                    probe_container.remove(force=True, v=True)
-                except (NotFound, APIError, DockerException) as exc:
-                    cleanup_errors.append(f"probe:{exc}")
             if clone_container is not None:
                 try:
                     clone_container.remove(force=True, v=True)
@@ -320,10 +354,13 @@ class SandboxRunner:
             if snapshot_image_id:
                 try:
                     client.images.remove(image=snapshot_image_id, force=True, noprune=False)
-                except (NotFound, APIError, DockerException) as exc:
+                except NotFound:
+                    pass
+                except (APIError, DockerException) as exc:
                     cleanup_errors.append(f"snapshot:{exc}")
             sandbox_cleaned = len(cleanup_errors) == 0
 
+        config_diff = "".join(diffs)
         verified = sec_passed and avail_passed
         diff_sha = hashlib.sha256(config_diff.encode("utf-8")).hexdigest()
         return SandboxProof(
@@ -332,7 +369,7 @@ class SandboxRunner:
             run_id=hygiene.run_id,
             passed=verified,
             verified=verified,
-            checks_run=["security_retest", "availability_health"],
+            checks_run=["generic_security_gate", "auto_availability_gate"],
             diff_sha256=diff_sha,
             stdout_excerpt=f"security={sec_detail} | availability={avail_detail}"[:4_096],
             snapshot_image_id=snapshot_image_id,

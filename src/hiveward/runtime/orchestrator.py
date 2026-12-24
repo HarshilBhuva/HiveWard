@@ -1,4 +1,4 @@
-"""Async pipeline orchestrator coordinating Monitor, Analyst, Quarantine, Patch, and Sandbox."""
+"""Async orchestrator: Monitor -> Analyst -> Quarantine -> Inspector -> Patch -> Sandbox."""
 
 import asyncio
 import uuid
@@ -22,6 +22,7 @@ from hiveward.policy.gatekeeper import Gatekeeper, can_enter_sandbox
 from hiveward.policy.quarantine import enforce_quarantine
 from hiveward.runtime.audit import ArtifactManifest, AuditLogger
 from hiveward.runtime.docker_hygiene import ZeroResidueDockerContext
+from hiveward.runtime.inspector import TargetInspector
 from hiveward.runtime.llm_client import build_llm_client
 from hiveward.runtime.sandbox import SandboxRunner
 from hiveward.soc.dispatcher import AlertDispatcher, StructuredJsonDispatcher
@@ -53,7 +54,10 @@ def _build_alert_card(
         f"{ev.timestamp.isoformat()} [{ev.source}] {ev.event_id}" for ev in cluster.events[:5]
     ]
     badge = "[QUARANTINED] " if finding.quarantine_enforced else ""
-    summary = f"{badge}{finding.title} on {finding.target_id}: {finding.summary}"
+    target_suffix = (
+        "" if finding.target_id.lower() in finding.title.lower() else f" on {finding.target_id}"
+    )
+    summary = f"{badge}{finding.title}{target_suffix}: {finding.summary}"
     return SocAlertCard(
         alert_id=f"alert-{uuid.uuid4().hex[:12]}",
         finding=finding,
@@ -73,7 +77,7 @@ def _build_alert_card(
 
 
 class Orchestrator:
-    """Coordinates ephemeral subagents, quarantine, gatekeeper, sandbox, and SOC alerting."""
+    """Coordinates ephemeral Zero-Privilege subagents, inspection, sandbox, and SOC alerting."""
 
     def __init__(
         self,
@@ -82,6 +86,7 @@ class Orchestrator:
         dispatcher: AlertDispatcher | None = None,
         audit_logger: AuditLogger | None = None,
         gatekeeper: Gatekeeper | None = None,
+        inspector: TargetInspector | None = None,
         sandbox_runner: SandboxRunner | None = None,
         max_concurrency: int = 3,
     ) -> None:
@@ -89,6 +94,7 @@ class Orchestrator:
         self._dispatcher: AlertDispatcher = dispatcher or StructuredJsonDispatcher()
         self._audit_logger = audit_logger
         self._gatekeeper = gatekeeper or Gatekeeper()
+        self._inspector = inspector or TargetInspector()
         self._sandbox_runner = sandbox_runner or SandboxRunner(gatekeeper=self._gatekeeper)
         self._max_concurrency = max(1, max_concurrency)
 
@@ -104,7 +110,6 @@ class Orchestrator:
         run_id: str,
     ) -> tuple[TelemetryCluster, Finding]:
         async with semaphore:
-            # Spawn a fresh ephemeral AnalystSubagent per cluster (no cross-incident state).
             analyst = AnalystSubagent(llm_client=self._llm_client)
             raw_finding = await asyncio.to_thread(analyst.run, cluster)
             self._audit(
@@ -172,9 +177,24 @@ class Orchestrator:
         if not enable_sandbox or hygiene is None:
             return _build_alert_card(finding, cluster)
 
-        # Spawn fresh ephemeral PatchSubagent per eligible finding.
+        # 1. Inspect target via read-only disposable clone.
+        profile = self._inspector.inspect(finding.target_id, hygiene)
+        self._audit(
+            "target_inspected",
+            {
+                "target_id": profile.target_id,
+                "os_id": profile.os_id,
+                "os_version": profile.os_version,
+                "package_manager": profile.package_manager,
+                "listening_tcp_ports": profile.listening_tcp_ports,
+                "config_count": len(profile.discovered_configs),
+            },
+            run_id=run_id,
+        )
+
+        # 2. Spawn fresh ephemeral PatchSubagent grounded in the discovered TargetProfile.
         patcher = PatchSubagent(llm_client=self._llm_client)
-        proposal = patcher.run(finding)
+        proposal = patcher.run(finding, profile)
         self._audit(
             "patch_proposed",
             {
@@ -186,6 +206,7 @@ class Orchestrator:
             run_id=run_id,
         )
 
+        # 3. Validate primitives strictly via Gatekeeper v2.
         decision = self._gatekeeper.validate_patch_proposal(proposal)
         if not decision.allowed:
             self._audit(
@@ -206,7 +227,8 @@ class Orchestrator:
                 verification_status="blocked_by_policy",
             )
 
-        proof = self._sandbox_runner.verify_proposal(proposal, hygiene)
+        # 4. Verify primitives inside a disposable clone with Auto-Derived Availability Gate.
+        proof = self._sandbox_runner.verify_proposal(proposal, profile, hygiene)
         proposal_with_diff = proposal.model_copy(update={"config_diff": proof.config_diff})
         rem_status: RemediationStatus = "sandbox_verified" if proof.verified else "sandbox_failed"
         self._audit(
@@ -253,7 +275,7 @@ class Orchestrator:
         hygiene: ZeroResidueDockerContext | None = None,
         run_id: str | None = None,
     ) -> list[SocAlertCard]:
-        """Run full Monitor -> Analyst -> Quarantine -> (optional) Patch + Sandbox loop."""
+        """Run Monitor -> Analyst -> Quarantine -> (optional) Inspect + Patch + Sandbox."""
         active_run_id = run_id or uuid.uuid4().hex[:16]
         self._audit(
             "triage_started",

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import time
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -13,7 +15,11 @@ from pydantic import BaseModel
 
 from hiveward.contracts.alerts import Finding, Severity
 from hiveward.contracts.policy import ActionTier
-from hiveward.contracts.remediation import PatchAction, PatchProposal
+from hiveward.contracts.remediation import (
+    ConfigReplaceAction,
+    PatchProposal,
+    ServiceReloadAction,
+)
 
 if TYPE_CHECKING:
     from hiveward.agents.base import LLMClient
@@ -27,10 +33,35 @@ _CATEGORY_RE = re.compile(r"^category:\s*(\S+)", re.MULTILINE)
 _FLAGS_RE = re.compile(r"^flag_ids:\s*(\S*)", re.MULTILINE)
 _EVENT_COUNT_RE = re.compile(r"^event_count:\s*(\d+)", re.MULTILINE)
 _EVENT_ID_RE = re.compile(r"event_id=(\S+)")
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
 class LLMClientError(RuntimeError):
     """Raised when an LLM backend fails or returns invalid schema-checked JSON."""
+
+
+def _extract_json_text(message: dict[str, Any]) -> str | None:
+    """Extract JSON string from standard string content, content-part lists, or fences."""
+    content = message.get("content")
+    if isinstance(content, list):
+        parts = [
+            str(part.get("text", ""))
+            for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+        ]
+        content = "\n".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        return None
+    text = content.strip()
+    fence_match = _CODE_FENCE_RE.search(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+    if not text.startswith("{"):
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    return text
 
 
 class OpenAICompatibleLLMClient:
@@ -42,9 +73,9 @@ class OpenAICompatibleLLMClient:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: float = 90.0,
         max_retries: int = 2,
-        max_tokens: int = 1024,
+        max_tokens: int | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         self._base_url = (
@@ -56,17 +87,31 @@ class OpenAICompatibleLLMClient:
         self._model = model or os.environ.get("HIVEWARD_LLM_MODEL") or _DEFAULT_MODEL
         self._timeout_seconds = timeout_seconds
         self._max_retries = max_retries
-        self._max_tokens = max_tokens
+        env_max = os.environ.get("HIVEWARD_LLM_MAX_TOKENS")
+        self._max_tokens = (
+            max_tokens if max_tokens is not None else (int(env_max) if env_max else 8192)
+        )
         self._transport = transport
 
-    def _build_payload(self, system_prompt: str, user_prompt: str) -> dict[str, Any]:
+    def _build_payload(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        schema: type[BaseModel],
+    ) -> dict[str, Any]:
+        schema_json = json.dumps(schema.model_json_schema(), separators=(",", ":"))
+        augmented_system = (
+            f"{system_prompt}\n\n"
+            f"Respond with ONLY a single valid JSON object matching this exact JSON Schema "
+            f"(no extra keys, no markdown prose):\n{schema_json}"
+        )
         return {
             "model": self._model,
             "temperature": 0,
             "max_tokens": self._max_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": system_prompt},
+                {"role": "system", "content": augmented_system},
                 {"role": "user", "content": user_prompt},
             ],
         }
@@ -84,7 +129,7 @@ class OpenAICompatibleLLMClient:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        payload = self._build_payload(system_prompt, user_prompt)
+        payload = self._build_payload(system_prompt, user_prompt, schema)
         last_error: Exception | None = None
 
         with httpx.Client(timeout=self._timeout_seconds, transport=self._transport) as client:
@@ -93,11 +138,40 @@ class OpenAICompatibleLLMClient:
                     response = client.post(url, headers=headers, json=payload)
                     response.raise_for_status()
                     data = response.json()
-                    content = data["choices"][0]["message"]["content"]
-                    if not isinstance(content, str):
-                        raise LLMClientError("LLM response content is not a JSON string.")
+                    message = data["choices"][0]["message"]
+                    if not isinstance(message, dict):
+                        raise LLMClientError("LLM response message is not an object.")
+                    content = _extract_json_text(message)
+                    if content is None:
+                        finish_reason = data["choices"][0].get("finish_reason", "unknown")
+                        raise LLMClientError(
+                            f"LLM response content is empty (finish_reason={finish_reason})."
+                        )
                     return schema.model_validate_json(content)
-                except (httpx.TimeoutException, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                except httpx.HTTPStatusError as exc:
+                    status_code = exc.response.status_code
+                    if 400 <= status_code < 500 and status_code != 429:
+                        raise LLMClientError(
+                            f"Non-retryable LLM HTTP error ({status_code})."
+                        ) from exc
+                    last_error = exc
+                    logger.warning(
+                        "llm_request_failed",
+                        attempt=attempt + 1,
+                        max_retries=self._max_retries,
+                        model=self._model,
+                        status_code=status_code,
+                        error_type=type(exc).__name__,
+                    )
+                    if attempt < self._max_retries and self._transport is None:
+                        retry_after = exc.response.headers.get("retry-after")
+                        delay = (
+                            min(float(retry_after), 15.0)
+                            if retry_after and retry_after.replace(".", "", 1).isdigit()
+                            else min(2.0 * (2**attempt), 8.0)
+                        )
+                        time.sleep(delay)
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
                     last_error = exc
                     logger.warning(
                         "llm_request_failed",
@@ -106,9 +180,11 @@ class OpenAICompatibleLLMClient:
                         model=self._model,
                         error_type=type(exc).__name__,
                     )
+                    if attempt < self._max_retries and self._transport is None:
+                        time.sleep(min(2.0 * (2**attempt), 8.0))
                 except (KeyError, IndexError, TypeError, ValueError) as exc:
                     raise LLMClientError(
-                        f"Invalid LLM JSON payload for {schema.__name__}."
+                        f"Invalid LLM JSON payload for {schema.__name__}: {exc}"
                     ) from exc
 
         raise LLMClientError(
@@ -118,7 +194,7 @@ class OpenAICompatibleLLMClient:
 
 
 class DeterministicHeuristicLLMClient:
-    """Offline, deterministic rule-backed analyzer implementing ``LLMClient``."""
+    """Offline, deterministic rule-backed analyzer emitting Findings & 5-Primitive plans."""
 
     def complete_json[T: BaseModel](
         self,
@@ -224,64 +300,121 @@ class DeterministicHeuristicLLMClient:
     def _complete_patch_proposal[T: BaseModel](self, user_prompt: str, schema: type[T]) -> T:
         target_match = _TARGET_RE.search(user_prompt)
         finding_match = re.search(r"^finding_id:\s*(\S+)", user_prompt, re.MULTILINE)
-        mitre_match = re.search(r"^mitre_attack_ids:\s*(\S*)", user_prompt, re.MULTILINE)
-        cve_match = re.search(r"^cve_ids:\s*(\S*)", user_prompt, re.MULTILINE)
 
         target_id = target_match.group(1) if target_match else "hiveward-target-unknown"
         finding_id = finding_match.group(1) if finding_match else "finding-unknown"
-        mitre_ids = mitre_match.group(1) if mitre_match else ""
-        cve_ids = cve_match.group(1) if cve_match else ""
 
-        if "T1110" in mitre_ids or "ssh" in target_id.lower():
-            proposal = PatchProposal(
-                proposal_id=f"prop-ssh-{uuid.uuid4().hex[:10]}",
-                finding_id=finding_id,
-                target_id=target_id,
-                tier=ActionTier.TIER1_SANDBOX,
-                rationale=(
-                    "Disable root login and password authentication while retaining "
-                    "key-based access for labops and enabling OpenSSH PerSourcePenalties."
-                ),
-                actions=[
-                    PatchAction(
-                        kind="sshd_harden_config",
-                        target_path="/etc/ssh/sshd_config",
-                        value="harden",
-                        parameters={
-                            "PermitRootLogin": "no",
-                            "PasswordAuthentication": "no",
-                            "MaxAuthTries": "3",
-                            "PerSourcePenalties": "yes",
-                        },
-                        description="Harden OpenSSH daemon configuration",
+        # Compose strictly from the 5 generic primitives using discovered config excerpts.
+        actions: list[ConfigReplaceAction | ServiceReloadAction] = []
+        rationale = ""
+        rollback = ""
+
+        if "path=/etc/ssh/sshd_config" in user_prompt or "PermitRootLogin yes" in user_prompt:
+            if "PermitRootLogin yes" in user_prompt:
+                actions.append(
+                    ConfigReplaceAction(
+                        path="/etc/ssh/sshd_config",
+                        search_block="PermitRootLogin yes",
+                        replace_block="PermitRootLogin no",
+                        validator="sshd",
+                        description="Disable direct root SSH login",
                     )
-                ],
-                rollback_plan="Restore original /etc/ssh/sshd_config backup and reload sshd.",
-            )
-        elif "CVE-2021-41773" in cve_ids or "T1190" in mitre_ids or "web" in target_id.lower():
-            proposal = PatchProposal(
-                proposal_id=f"prop-web-{uuid.uuid4().hex[:10]}",
-                finding_id=finding_id,
-                target_id=target_id,
-                tier=ActionTier.TIER1_SANDBOX,
-                rationale=(
-                    "Restrict Apache root <Directory /> access to 'Require all denied' "
-                    "to block CVE-2021-41773 path traversal while keeping /health available."
-                ),
-                actions=[
-                    PatchAction(
-                        kind="apache_restrict_root_directory",
-                        target_path="/usr/local/apache2/conf/httpd.conf",
-                        value="Require all denied",
-                        parameters={"directive": "Require all denied"},
-                        description="Restrict Apache root directory access",
+                )
+            if "PasswordAuthentication yes" in user_prompt:
+                actions.append(
+                    ConfigReplaceAction(
+                        path="/etc/ssh/sshd_config",
+                        search_block="PasswordAuthentication yes",
+                        replace_block="PasswordAuthentication no",
+                        validator="sshd",
+                        description="Disable password-based SSH authentication",
                     )
-                ],
-                rollback_plan="Restore original httpd.conf backup and run apachectl -k graceful.",
+                )
+            if "MaxAuthTries 10" in user_prompt:
+                actions.append(
+                    ConfigReplaceAction(
+                        path="/etc/ssh/sshd_config",
+                        search_block="MaxAuthTries 10",
+                        replace_block="MaxAuthTries 3",
+                        validator="sshd",
+                        description="Limit SSH maximum authentication attempts",
+                    )
+                )
+            if "PerSourcePenalties no" in user_prompt:
+                actions.append(
+                    ConfigReplaceAction(
+                        path="/etc/ssh/sshd_config",
+                        search_block="PerSourcePenalties no",
+                        replace_block="PerSourcePenalties yes",
+                        validator="sshd",
+                        description="Enable OpenSSH per-source penalties",
+                    )
+                )
+            if not actions:
+                actions.append(
+                    ConfigReplaceAction(
+                        path="/etc/ssh/sshd_config",
+                        search_block="PasswordAuthentication yes",
+                        replace_block="PasswordAuthentication no",
+                        validator="sshd",
+                        description="Disable password-based SSH authentication",
+                    )
+                )
+            actions.append(
+                ServiceReloadAction(
+                    service="sshd",
+                    strategy="hup",
+                    description="Reload sshd configuration",
+                )
             )
+            rationale = (
+                "Harden discovered OpenSSH configuration to disable root/password logins, "
+                "limit retries, and enable per-source penalties while retaining key auth."
+            )
+            rollback = "Restore original /etc/ssh/sshd_config backup and reload sshd."
+        elif (
+            "path=/usr/local/apache2/conf/httpd.conf" in user_prompt
+            or "CVE-2021-41773" in user_prompt
+        ):
+            actions = [
+                ConfigReplaceAction(
+                    path="/usr/local/apache2/conf/httpd.conf",
+                    search_block=(
+                        "<Directory />\n    AllowOverride none\n    Require all granted\n"
+                        "</Directory>"
+                    ),
+                    replace_block=(
+                        "<Directory />\n    AllowOverride none\n    Require all denied\n"
+                        "</Directory>"
+                    ),
+                    validator="httpd",
+                    description="Deny unmapped filesystem root access in httpd.conf",
+                ),
+                ServiceReloadAction(
+                    service="httpd",
+                    strategy="graceful",
+                    description="Gracefully reload Apache httpd",
+                ),
+            ]
+            rationale = (
+                "Restore 'Require all denied' on Apache root <Directory /> to block "
+                "encoded path traversal while keeping explicitly allowed endpoints online."
+            )
+            rollback = "Restore original httpd.conf backup and run apachectl -k graceful."
         else:
-            raise LLMClientError(f"No deterministic remediation template for target='{target_id}'.")
+            raise LLMClientError(
+                f"No deterministic primitive template matched target='{target_id}'."
+            )
 
+        proposal = PatchProposal(
+            proposal_id=f"prop-{uuid.uuid4().hex[:12]}",
+            finding_id=finding_id,
+            target_id=target_id,
+            tier=ActionTier.TIER1_SANDBOX,
+            rationale=rationale,
+            actions=actions,  # type: ignore[arg-type]
+            rollback_plan=rollback,
+        )
         return schema.model_validate(proposal.model_dump())
 
 

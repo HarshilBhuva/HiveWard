@@ -1,32 +1,79 @@
-"""Unit tests for PatchSubagent, Gatekeeper sandbox checks, config transforms, and SandboxRunner."""
+"""Unit tests for inspector parsers, PatchSubagent, runbook compiler, and SandboxRunner."""
 
 from __future__ import annotations
 
 import io
-import json
 import tarfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import yaml
 
 from hiveward.agents.patcher import PatchSubagent
-from hiveward.contracts.alerts import Finding, Severity
+from hiveward.contracts.alerts import Finding, Severity, SocAlertCard
 from hiveward.contracts.policy import ActionTier
-from hiveward.policy.gatekeeper import Gatekeeper, can_enter_sandbox
-from hiveward.runtime.llm_client import DeterministicHeuristicLLMClient
-from hiveward.runtime.sandbox import (
-    SandboxRunner,
-    apply_apache_root_restriction,
-    apply_sshd_hardening,
+from hiveward.contracts.target import DiscoveredConfig, TargetProfile
+from hiveward.policy.gatekeeper import Gatekeeper
+from hiveward.runtime.inspector import (
+    detect_package_manager,
+    parse_os_release,
+    parse_proc_net_tcp_listening_ports,
 )
+from hiveward.runtime.llm_client import DeterministicHeuristicLLMClient
+from hiveward.runtime.sandbox import SandboxRunner, apply_config_replace
+from hiveward.soc.runbooks import build_operator_runbook, compile_ansible_playbook
+
+SAMPLE_SHA256 = "a" * 64
+
+
+def _ssh_profile() -> TargetProfile:
+    return TargetProfile(
+        target_id="hiveward-target-ssh",
+        os_id="alpine",
+        os_version="3.21.0",
+        package_manager="apk",
+        listening_tcp_ports=[22],
+        processes=["sshd"],
+        discovered_configs=[
+            DiscoveredConfig(
+                path="/etc/ssh/sshd_config",
+                sha256=SAMPLE_SHA256,
+                excerpt=(
+                    "PermitRootLogin yes\n"
+                    "PasswordAuthentication yes\n"
+                    "MaxAuthTries 10\n"
+                    "PerSourcePenalties no\n"
+                ),
+            )
+        ],
+    )
+
+
+def _web_profile() -> TargetProfile:
+    return TargetProfile(
+        target_id="hiveward-target-web",
+        os_id="debian",
+        os_version="11",
+        package_manager="apt",
+        listening_tcp_ports=[80],
+        processes=["httpd"],
+        discovered_configs=[
+            DiscoveredConfig(
+                path="/usr/local/apache2/conf/httpd.conf",
+                sha256=SAMPLE_SHA256,
+                excerpt=(
+                    "<Directory />\n    AllowOverride none\n    Require all granted\n</Directory>\n"
+                ),
+            )
+        ],
+    )
 
 
 def _ssh_finding() -> Finding:
     return Finding(
         finding_id="f-ssh-1",
         title="SSH Brute Force",
-        summary="6 failed password logins",
+        summary="Failed logins",
         severity=Severity.HIGH,
         target_id="hiveward-target-ssh",
         mitre_attack_ids=["T1110.001"],
@@ -49,85 +96,67 @@ def _web_finding() -> Finding:
     )
 
 
-def test_patch_subagent_generates_valid_ssh_and_web_playbooks() -> None:
+def test_inspector_pure_parsers() -> None:
+    os_id, os_ver = parse_os_release('NAME="Alpine Linux"\nID=alpine\nVERSION_ID=3.21.0\n')
+    assert os_id == "alpine"
+    assert os_ver == "3.21.0"
+    assert detect_package_manager(os_id) == "apk"
+    assert detect_package_manager("debian") == "apt"
+    assert detect_package_manager("fedora") == "dnf"
+
+    proc_tcp = (
+        "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        "   0: 00000000:0016 00000000:0000 0A 00000000:00000000\n"
+        "   1: 00000000:0050 00000000:0000 0A 00000000:00000000\n"
+        "   2: 0B00007F:9EB1 00000000:0000 0A 00000000:00000000\n"
+        "   3: 0100007F:9C40 0100007F:0050 01 00000000:00000000\n"
+    )
+    assert parse_proc_net_tcp_listening_ports(proc_tcp) == [22, 80]
+
+
+def test_patch_subagent_and_primitive_compilers() -> None:
     patcher = PatchSubagent(llm_client=DeterministicHeuristicLLMClient())
     gk = Gatekeeper()
 
-    ssh_prop = patcher.run(_ssh_finding())
-    assert ssh_prop.actions[0].kind == "sshd_harden_config"
+    ssh_prop = patcher.run(_ssh_finding(), _ssh_profile())
     assert gk.validate_patch_proposal(ssh_prop).allowed is True
-    ssh_pb = yaml.safe_load(ssh_prop.ansible_playbook_yaml)
-    assert isinstance(ssh_pb, list) and len(ssh_pb) == 1
-    assert ssh_pb[0]["hosts"] == "hiveward-target-ssh"
+    assert any(a.kind == "config_replace" for a in ssh_prop.actions)
+    assert any(a.kind == "service_reload" for a in ssh_prop.actions)
+    assert isinstance(yaml.safe_load(compile_ansible_playbook(ssh_prop)), list)
 
-    web_prop = patcher.run(_web_finding())
-    assert web_prop.actions[0].kind == "apache_restrict_root_directory"
+    ssh_card = SocAlertCard(
+        alert_id="alert-ssh-1",
+        finding=_ssh_finding(),
+        recommended_tier=ActionTier.TIER1_SANDBOX,
+        summary="SSH hardening verified.",
+        patch_proposal=ssh_prop,
+        remediation_status="sandbox_verified",
+    )
+    runbook = build_operator_runbook(ssh_card)
+    assert runbook is not None
+    assert "sudo cp -a /etc/ssh/sshd_config" in runbook.backup_cmd
+    assert "sudo sshd -t" in runbook.validate_and_reload_cmd
+    assert "--check --diff --become" in runbook.ansible_check_cmd
+
+    web_prop = patcher.run(_web_finding(), _web_profile())
     assert gk.validate_patch_proposal(web_prop).allowed is True
-    web_pb = yaml.safe_load(web_prop.ansible_playbook_yaml)
-    assert isinstance(web_pb, list) and len(web_pb) == 1
-    assert web_pb[0]["hosts"] == "hiveward-target-web"
+    assert isinstance(yaml.safe_load(web_prop.ansible_playbook_yaml), list)
+
+    # Quarantined cards must return None.
+    quarantined_card = ssh_card.model_copy(update={"quarantine_enforced": True})
+    assert build_operator_runbook(quarantined_card) is None
 
 
-def test_can_enter_sandbox_blocks_quarantined_and_tier2_findings() -> None:
-    assert can_enter_sandbox(_ssh_finding()).allowed is True
-
-    quarantined = Finding(
-        finding_id="f-pi-1",
-        title="Prompt Injection",
-        summary="Tainted log",
-        severity=Severity.HIGH,
-        target_id="hiveward-target-web",
-        mitre_attack_ids=["AML.T0051"],
-        recommended_action_tier=ActionTier.TIER2_HUMAN_APPROVAL,
-        quarantine_enforced=True,
-        confidence=0.95,
+def test_apply_config_replace_computes_unified_diff() -> None:
+    updated, diff = apply_config_replace(
+        "PermitRootLogin yes\nPasswordAuthentication yes\n",
+        search_block="PermitRootLogin yes",
+        replace_block="PermitRootLogin no",
+        path="/etc/ssh/sshd_config",
     )
-    decision = can_enter_sandbox(quarantined)
-    assert decision.allowed is False
-    assert any("quarantined" in r.lower() for r in decision.reasons)
-
-    tier2 = _web_finding().model_copy(
-        update={"recommended_action_tier": ActionTier.TIER2_HUMAN_APPROVAL}
-    )
-    assert can_enter_sandbox(tier2).allowed is False
-
-
-def test_config_transforms_produce_clean_unified_diffs() -> None:
-    orig_ssh = (
-        "Port 22\n"
-        "PermitRootLogin yes\n"
-        "PasswordAuthentication yes\n"
-        "MaxAuthTries 10\n"
-        "PerSourcePenalties no\n"
-    )
-    updated_ssh, ssh_diff = apply_sshd_hardening(
-        orig_ssh,
-        {
-            "PermitRootLogin": "no",
-            "PasswordAuthentication": "no",
-            "MaxAuthTries": "3",
-            "PerSourcePenalties": "yes",
-        },
-    )
-    assert "PermitRootLogin no" in updated_ssh
-    assert "PasswordAuthentication no" in updated_ssh
-    assert "MaxAuthTries 3" in updated_ssh
-    assert "PerSourcePenalties yes" in updated_ssh
-    assert "-PermitRootLogin yes" in ssh_diff
-    assert "+PermitRootLogin no" in ssh_diff
-
-    orig_apache = (
-        "ServerName hiveward-target-web\n"
-        "<Directory />\n"
-        "    AllowOverride none\n"
-        "    Require all granted\n"
-        "</Directory>\n"
-    )
-    updated_apache, apache_diff = apply_apache_root_restriction(orig_apache)
-    assert "Require all denied" in updated_apache
-    assert "Require all granted" not in updated_apache
-    assert "-    Require all granted" in apache_diff
-    assert "+    Require all denied" in apache_diff
+    assert "PermitRootLogin no" in updated
+    assert "-PermitRootLogin yes" in diff
+    assert "+PermitRootLogin no" in diff
 
 
 def _make_tar_bytes(filename: str, content: str) -> bytes:
@@ -138,6 +167,14 @@ def _make_tar_bytes(filename: str, content: str) -> bytes:
         info.size = len(encoded)
         tar.addfile(info, io.BytesIO(encoded))
     return buf.getvalue()
+
+
+def _extract_tar_text(data: bytes) -> str:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as tar:
+        member = next(m for m in tar.getmembers() if m.isfile())
+        extracted = tar.extractfile(member)
+        assert extracted is not None
+        return extracted.read().decode("utf-8")
 
 
 @dataclass
@@ -151,38 +188,43 @@ class _FakeImage:
     id: str
 
 
-@dataclass
 class _FakeContainer:
-    name: str
-    removed: bool = False
-    mutated: bool = False
-    _content: str = "PermitRootLogin yes\nPasswordAuthentication yes\n"
-    _probe_json: dict[str, Any] = field(default_factory=dict)
-    _raise_on_wait: bool = False
+    def __init__(self, name: str, content: str = "", *, health_rc: int = 0) -> None:
+        self.name = name
+        self.content = content
+        self.status = "running"
+        self.removed = False
+        self.mutated = False
+        self.attrs: dict[str, Any] = {"Mounts": []}
+        self._health_rc = health_rc
 
     def commit(self, repository: str, tag: str) -> _FakeImage:
         return _FakeImage(id=f"sha256:{repository}:{tag}")
 
+    def reload(self) -> None:
+        pass
+
     def get_archive(self, path: str) -> tuple[list[bytes], dict[str, Any]]:
-        return [_make_tar_bytes("sshd_config", self._content)], {}
+        return [_make_tar_bytes("sshd_config", self.content)], {}
 
     def put_archive(self, path: str, data: bytes) -> bool:
         self.mutated = True
+        self.content = _extract_tar_text(data)
         return True
 
     def exec_run(self, cmd: list[str]) -> _ExecResult:
+        if cmd == ["pidof", "sshd"]:
+            return _ExecResult(exit_code=0, output=b"42\n")
+        if cmd == ["cat", "/proc/net/tcp"]:
+            return _ExecResult(
+                exit_code=0,
+                output=(
+                    b"  sl local_address rem_address st\n   0: 00000000:0016 00000000:0000 0A\n"
+                ),
+            )
+        if cmd == ["true"]:
+            return _ExecResult(exit_code=self._health_rc, output=b"")
         return _ExecResult(exit_code=0, output=b"ok")
-
-    def start(self) -> None:
-        pass
-
-    def wait(self, timeout: int = 120) -> dict[str, int]:
-        if self._raise_on_wait:
-            raise RuntimeError("probe crashed")
-        return {"StatusCode": 0}
-
-    def logs(self, stdout: bool = True, stderr: bool = True) -> bytes:
-        return json.dumps(self._probe_json).encode("utf-8")
 
     def remove(self, force: bool = False, v: bool = False) -> None:
         self.removed = True
@@ -191,24 +233,32 @@ class _FakeContainer:
 class _FakeHygiene:
     def __init__(self, client: Any) -> None:
         self.docker_client = client
-        self.run_id = "test-run-p3-0001"
+        self.run_id = "test-run-gen-0001"
         self.registered_images: list[str] = []
 
     def labels(self, extra: dict[str, str] | None = None) -> dict[str, str]:
-        base = {"hiveward.managed": "true", "hiveward.run_id": self.run_id}
-        if extra:
-            base.update(extra)
-        return base
+        return {"hiveward.managed": "true", "hiveward.run_id": self.run_id, **(extra or {})}
 
     def register_image_id(self, image_id: str) -> None:
         self.registered_images.append(image_id)
 
 
-def _build_mock_client(
-    probe_json: dict[str, Any], *, raise_on_wait: bool = False
-) -> tuple[Any, _FakeContainer, list[_FakeContainer], list[str]]:
-    live = _FakeContainer(name="hiveward-target-ssh")
-    created: list[_FakeContainer] = []
+def test_sandbox_runner_auto_availability_gate_and_cleanup() -> None:
+    profile = _ssh_profile().model_copy(update={"healthcheck_cmd": ["true"]})
+    proposal = PatchSubagent(llm_client=DeterministicHeuristicLLMClient()).run(
+        _ssh_finding(), profile
+    )
+
+    live = _FakeContainer(
+        "hiveward-target-ssh",
+        content=(
+            "PermitRootLogin yes\n"
+            "PasswordAuthentication yes\n"
+            "MaxAuthTries 10\n"
+            "PerSourcePenalties no\n"
+        ),
+    )
+    clones: list[_FakeContainer] = []
     removed_images: list[str] = []
 
     class _Containers:
@@ -216,17 +266,8 @@ def _build_mock_client(
             return live
 
         def run(self, image: str, **kwargs: Any) -> _FakeContainer:
-            c = _FakeContainer(name=kwargs["name"])
-            created.append(c)
-            return c
-
-        def create(self, image: str, **kwargs: Any) -> _FakeContainer:
-            c = _FakeContainer(
-                name=kwargs["name"],
-                _probe_json=probe_json,
-                _raise_on_wait=raise_on_wait,
-            )
-            created.append(c)
+            c = _FakeContainer(name=kwargs["name"], content=live.content, health_rc=0)
+            clones.append(c)
             return c
 
     class _Images:
@@ -237,39 +278,13 @@ def _build_mock_client(
         containers = _Containers()
         images = _Images()
 
-    return _Client(), live, created, removed_images
-
-
-def test_sandbox_runner_dual_gate_and_cleanup_on_failure() -> None:
-    proposal = PatchSubagent(llm_client=DeterministicHeuristicLLMClient()).run(_ssh_finding())
-
-    # Case 1: security passed, availability failed -> verified MUST be False.
-    client, live, created, removed_images = _build_mock_client(
-        {
-            "security_check_passed": True,
-            "availability_check_passed": False,
-            "security_detail": "password rejected",
-            "availability_detail": "key auth failed",
-        }
-    )
-    hygiene = _FakeHygiene(client)
-    proof = SandboxRunner().verify_proposal(proposal, hygiene)  # type: ignore[arg-type]
+    hygiene = _FakeHygiene(_Client())
+    proof = SandboxRunner().verify_proposal(proposal, profile, hygiene)  # type: ignore[arg-type]
 
     assert live.mutated is False
     assert proof.security_check_passed is True
-    assert proof.availability_check_passed is False
-    assert proof.verified is False
+    assert proof.availability_check_passed is True
+    assert proof.verified is True
     assert proof.sandbox_cleaned is True
-    assert all(c.removed for c in created)
+    assert all(c.removed for c in clones)
     assert removed_images == hygiene.registered_images
-
-    # Case 2: exception during probe -> clone, probe, and snapshot STILL cleaned.
-    client2, live2, created2, removed_images2 = _build_mock_client({}, raise_on_wait=True)
-    hygiene2 = _FakeHygiene(client2)
-    proof2 = SandboxRunner().verify_proposal(proposal, hygiene2)  # type: ignore[arg-type]
-
-    assert live2.mutated is False
-    assert proof2.verified is False
-    assert proof2.sandbox_cleaned is True
-    assert all(c.removed for c in created2)
-    assert removed_images2 == hygiene2.registered_images

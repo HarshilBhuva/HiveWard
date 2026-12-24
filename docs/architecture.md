@@ -1,6 +1,6 @@
 # HiveWard Architecture
 
-High-level overview of the HiveWard v0.1.0 architecture and trust boundaries.
+High-level overview of the HiveWard v0.1.0 **Zero-Privilege Defender** architecture and trust boundaries.
 
 ```mermaid
 flowchart LR
@@ -8,14 +8,12 @@ flowchart LR
     Sanitizer --> Monitor["MonitorSubagent (TIER0_READ)"]
     Monitor --> Analyst["AnalystSubagent (TIER0_READ)"]
     Analyst --> Quarantine["Deterministic Quarantine (AML.T0051)"]
-    Quarantine -->|"Blocked"| SOC["SOC Alert / Case Report / Webhook"]
+    Quarantine -->|"Blocked"| SOC["SOC Report (Read-Only Guidance)"]
     Quarantine -->|"Eligible (TIER1_SANDBOX)"| Gatekeeper["Allowlist Gatekeeper"]
     Gatekeeper --> Patcher["PatchSubagent"]
     Patcher --> Sandbox["Clone-Only SandboxRunner (Dual Gate)"]
-    Sandbox --> SOC
-    SOC --> Approval["Human Approval (proof SHA-256)"]
-    Approval --> Remediator["Remediator (Backup + Auto-Rollback)"]
-    Remediator --> Ledger["Zero-Residue Docker + JSONL Audit"]
+    Sandbox --> Runbook["Verified sudo / Ansible Runbook"]
+    Runbook --> Operator["Human SOC / SysOps Operator"]
 ```
 
 ## Layers

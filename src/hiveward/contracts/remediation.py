@@ -1,39 +1,90 @@
-"""Remediation proposal, sandbox verification proof, approval, and rollback contracts."""
+"""Composable 5-primitive remediation proposal and sandbox verification contracts."""
 
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from hiveward.contracts.policy import ActionTier
 
-AllowedActionKind = Literal[
-    "update_package",
-    "write_config",
-    "apply_patch",
-    "restart_service",
-    "set_file_mode",
-    "sshd_harden_config",
-    "apache_restrict_root_directory",
-]
+ConfigValidator = Literal["sshd", "httpd", "nginx", "none"]
+SupportedPackageManager = Literal["apk", "apt", "dnf"]
+SupportedService = Literal["sshd", "httpd", "nginx", "redis"]
+ReloadStrategy = Literal["hup", "graceful", "restart"]
 
 
-class PatchAction(BaseModel):
-    """Single structured remediation action subject to gatekeeper allowlisting."""
+class ConfigReplaceAction(BaseModel):
+    """Declarative substring/block replacement inside an allowlisted configuration file."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    kind: AllowedActionKind
-    target_path: str = Field(..., min_length=1, max_length=512)
-    value: str = Field(default="", max_length=8_192)
-    parameters: dict[str, str] = Field(default_factory=dict)
+    kind: Literal["config_replace"] = "config_replace"
+    path: str = Field(..., min_length=1, max_length=512)
+    search_block: str = Field(..., min_length=1, max_length=4_096)
+    replace_block: str = Field(..., min_length=1, max_length=4_096)
+    validator: ConfigValidator = "none"
     description: str = Field(..., min_length=1, max_length=256)
 
 
+class PackageUpgradeAction(BaseModel):
+    """Declarative package upgrade executed via fixed argv (never shell=True)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["package_upgrade"] = "package_upgrade"
+    manager: SupportedPackageManager
+    packages: list[str] = Field(..., min_length=1, max_length=16)
+    description: str = Field(..., min_length=1, max_length=256)
+
+
+class FilePermissionsAction(BaseModel):
+    """Declarative octal permission and optional ownership hardening on an allowlisted path."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["file_permissions"] = "file_permissions"
+    path: str = Field(..., min_length=1, max_length=512)
+    mode: str = Field(..., pattern=r"^0?[0-7]{3,4}$")
+    owner: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9_.-]+(?::[a-zA-Z0-9_.-]+)?$")
+    description: str = Field(..., min_length=1, max_length=256)
+
+
+class SysctlSetAction(BaseModel):
+    """Declarative kernel parameter hardening under allowlisted sysctl namespaces."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["sysctl_set"] = "sysctl_set"
+    key: str = Field(..., min_length=3, max_length=128)
+    value: str = Field(..., min_length=1, max_length=64)
+    description: str = Field(..., min_length=1, max_length=256)
+
+
+class ServiceReloadAction(BaseModel):
+    """Declarative reload/restart of an allowlisted daemon."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    kind: Literal["service_reload"] = "service_reload"
+    service: SupportedService
+    strategy: ReloadStrategy = "hup"
+    description: str = Field(..., min_length=1, max_length=256)
+
+
+PrimitiveAction = Annotated[
+    ConfigReplaceAction
+    | PackageUpgradeAction
+    | FilePermissionsAction
+    | SysctlSetAction
+    | ServiceReloadAction,
+    Field(discriminator="kind"),
+]
+
+
 class PatchProposal(BaseModel):
-    """Proposed remediation plan targeting a single managed HiveWard target."""
+    """Proposed remediation plan composed strictly of safe allowlisted primitives."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -42,9 +93,9 @@ class PatchProposal(BaseModel):
     target_id: str = Field(..., min_length=1, max_length=128)
     tier: ActionTier = ActionTier.TIER1_SANDBOX
     rationale: str = Field(..., min_length=1, max_length=2_048)
-    actions: list[PatchAction] = Field(..., min_length=1)
+    actions: list[PrimitiveAction] = Field(..., min_length=1, max_length=6)
     rollback_plan: str = Field(..., min_length=1, max_length=2_048)
-    ansible_playbook_yaml: str = Field(default="", max_length=16_384)
+    ansible_playbook_yaml: str = Field(default="", max_length=32_768)
     config_diff: str = Field(default="", max_length=32_768)
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
@@ -55,7 +106,7 @@ class PatchProposal(BaseModel):
 
 
 class SandboxProof(BaseModel):
-    """Deterministic evidence record proving a patch was verified in an isolated sandbox."""
+    """Deterministic evidence record proving a patch was verified in an isolated clone."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -79,52 +130,6 @@ class SandboxProof(BaseModel):
 
 
 def compute_proof_sha256(proof: SandboxProof) -> str:
-    """Compute a canonical JSON SHA-256 digest binding approvals to an exact SandboxProof."""
+    """Compute a canonical JSON SHA-256 digest for tamper-evident proof reporting."""
     canonical = json.dumps(proof.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
-class ApprovalDecision(BaseModel):
-    """Explicit human approval record bound cryptographically to a verified SandboxProof."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    alert_id: str = Field(..., min_length=1, max_length=128)
-    proposal_id: str = Field(..., min_length=1, max_length=128)
-    approved: bool
-    approver: str = Field(..., min_length=1, max_length=128)
-    reason: str = Field(..., min_length=1, max_length=1_024)
-    sandbox_proof_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
-    decided_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
-
-
-class ApplyRecord(BaseModel):
-    """Immutable audit record capturing a human-approved live apply and dual-gate check."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    alert_id: str = Field(..., min_length=1, max_length=128)
-    proposal_id: str = Field(..., min_length=1, max_length=128)
-    target_name: str = Field(..., min_length=1, max_length=128)
-    action_kind: AllowedActionKind
-    pre_apply_config_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
-    post_apply_config_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
-    backup_path: str = Field(..., min_length=1, max_length=1_024)
-    post_apply_security_passed: bool
-    post_apply_availability_passed: bool
-    applied: bool
-    auto_rolled_back: bool = False
-    detail: str = Field(default="", max_length=2_048)
-
-
-class RollbackRecord(BaseModel):
-    """Immutable audit record proving a target configuration was restored byte-for-byte."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    target_name: str = Field(..., min_length=1, max_length=128)
-    restored_config_sha256: str = Field(..., pattern=r"^[a-fA-F0-9]{64}$")
-    matches_pre_apply: bool
-    availability_check_passed: bool
-    rolled_back: bool
-    detail: str = Field(default="", max_length=2_048)

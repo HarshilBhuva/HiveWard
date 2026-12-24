@@ -1,4 +1,4 @@
-"""Runtime infrastructure: zero-residue Docker hygiene, audit logging, and stubs."""
+"""Runtime infrastructure: zero-residue Docker hygiene, inspector, sandbox, and orchestrator."""
 
 from hiveward.runtime.audit import ArtifactEntry, ArtifactManifest, AuditLogger, compute_sha256
 from hiveward.runtime.docker_hygiene import (
@@ -11,6 +11,12 @@ from hiveward.runtime.docker_hygiene import (
     cleanup_managed_resources,
     snapshot_docker_state,
 )
+from hiveward.runtime.inspector import (
+    TargetInspector,
+    detect_package_manager,
+    parse_os_release,
+    parse_proc_net_tcp_listening_ports,
+)
 from hiveward.runtime.llm_client import (
     DeterministicHeuristicLLMClient,
     LLMClientError,
@@ -18,12 +24,10 @@ from hiveward.runtime.llm_client import (
     build_llm_client,
 )
 from hiveward.runtime.orchestrator import Orchestrator, PipelineResult
-from hiveward.runtime.remediator import RemediationDeniedError, Remediator
 from hiveward.runtime.sandbox import (
     SandboxConfig,
     SandboxRunner,
-    apply_apache_root_restriction,
-    apply_sshd_hardening,
+    apply_config_replace,
     compute_unified_diff,
 )
 from hiveward.runtime.telemetry import (
@@ -47,21 +51,22 @@ __all__ = [
     "OpenAICompatibleLLMClient",
     "Orchestrator",
     "PipelineResult",
-    "RemediationDeniedError",
-    "Remediator",
     "SandboxConfig",
     "SandboxRunner",
+    "TargetInspector",
     "WazuhMCPClient",
     "ZeroResidueDockerContext",
-    "apply_apache_root_restriction",
-    "apply_sshd_hardening",
+    "apply_config_replace",
     "build_llm_client",
     "cleanup_managed_resources",
     "collect_container_telemetry",
     "compute_sha256",
     "compute_unified_diff",
+    "detect_package_manager",
     "normalize_wazuh_alerts",
     "parse_apache_logs",
+    "parse_os_release",
+    "parse_proc_net_tcp_listening_ports",
     "parse_ssh_logs",
     "snapshot_docker_state",
 ]

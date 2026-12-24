@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 import httpx
 import structlog
 
+from hiveward.soc.runbooks import build_operator_runbook
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -197,17 +199,41 @@ def render_markdown_report(cards: list[SocAlertCard]) -> str:
                         "```",
                     ]
                 )
-            if card.remediation_status == "sandbox_verified":
+            runbook = build_operator_runbook(card)
+            if runbook is not None:
                 lines.extend(
                     [
                         "",
-                        "### Operator Approval / Rollback Commands",
+                        "### Human Remediation Runbook (Apply with `sudo`)",
                         "",
+                        "> HiveWard operates with zero host privileges. Review the sandbox proof "
+                        "and diff above, then execute these verified steps on the target host "
+                        "under your operator credentials.",
+                        "",
+                        "**1. Backup**",
                         "```bash",
-                        f"hiveward approve --alerts alerts.json --alert-id {card.alert_id} "
-                        '--approver "<name>" --reason "Verified sandbox proof" '
-                        "--backup-dir artifacts/backups",
-                        "hiveward rollback --apply-record artifacts/backups/apply-record.json",
+                        runbook.backup_cmd,
+                        "```",
+                        "**2. Apply Verified Fix**",
+                        "```bash",
+                        runbook.apply_cmd,
+                        "```",
+                        "**3. Validate & Reload**",
+                        "```bash",
+                        runbook.validate_and_reload_cmd,
+                        "```",
+                        "**4. Live Verification**",
+                        "```bash",
+                        runbook.verify_cmd,
+                        "```",
+                        "**5. Rollback**",
+                        "```bash",
+                        runbook.rollback_cmd,
+                        "```",
+                        "**Ansible Alternative**",
+                        "```bash",
+                        runbook.ansible_check_cmd,
+                        runbook.ansible_apply_cmd,
                         "```",
                     ]
                 )

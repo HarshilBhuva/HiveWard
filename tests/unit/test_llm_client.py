@@ -93,3 +93,24 @@ def test_openai_compatible_client_retries_on_timeout_and_hides_key(
     assert attempts == 3
     assert result.verdict == "ok"
     assert api_token_fixture not in caplog.text
+
+
+@pytest.mark.parametrize("status_code", [402, 404])
+def test_openai_compatible_client_fails_fast_on_non_retryable_4xx(status_code: int) -> None:
+    attempts = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(status_code, json={"error": "client error"})
+
+    client = OpenAICompatibleLLMClient(
+        base_url="https://mock.local/v1",
+        api_key="placeholder-key-for-test",
+        max_retries=2,
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(LLMClientError, match=str(status_code)):
+        client.complete_json(system_prompt="sys", user_prompt="usr", schema=_DummyOutput)
+
+    assert attempts == 1

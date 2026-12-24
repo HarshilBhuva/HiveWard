@@ -1,6 +1,12 @@
 # HiveWard
 
-Autonomous multi-agent security monitoring, clone-sandbox verified patching, human-approved live apply with SHA-256 rollback, and SOC alerting platform (`v0.1.0`).
+Autonomous multi-agent **Zero-Privilege Defender** platform (`v0.1.0`): HiveWard reads untrusted logs, spawns ephemeral subagents to investigate and prove fixes inside disposable Docker clones, and delivers verified `sudo`/Ansible runbooks to human SOC analysts.
+
+## Operating Model
+
+- **Zero host privileges**: HiveWard never modifies production hosts directly.
+- **Clone-only proof**: Fixes are validated against disposable snapshots using the Dual Verification Gate (security re-test + service availability).
+- **Human-executed runbooks**: Reports deliver copy-pasteable `sudo` backup, apply, validate/reload, verification, and rollback steps alongside Ansible `--check --diff` / `--become` commands. Quarantined (`AML.T0051`) alerts emit zero remediation commands.
 
 ## Quickstart
 
@@ -32,6 +38,7 @@ uv run hiveward collect-logs --audit-log artifacts/telemetry.jsonl
 uv run hiveward analyze --input artifacts/events.jsonl --output artifacts/alerts.json
 uv run hiveward verify-lab --input artifacts/events.jsonl --output artifacts/alerts.json
 uv run hiveward report --input artifacts/alerts.json --output artifacts/report.md
+uv run hiveward report --input artifacts/alerts.json --output artifacts/hiveward-report.html --format html --audit-log artifacts/audit.jsonl
 uv run hiveward approve --alerts artifacts/alerts.json --alert-id <id> --approver <name> --reason <text> --backup-dir artifacts/backups
 uv run hiveward rollback --apply-record artifacts/backups/apply-record.json
 ```

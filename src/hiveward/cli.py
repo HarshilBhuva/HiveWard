@@ -1,4 +1,4 @@
-"""Command-line interface for HiveWard."""
+"""Command-line interface for HiveWard (strictly Zero-Privilege)."""
 
 import json
 from pathlib import Path
@@ -10,22 +10,22 @@ from docker.errors import DockerException
 
 from hiveward import __version__
 from hiveward.contracts.alerts import SocAlertCard, TelemetryEvent
-from hiveward.contracts.remediation import ApplyRecord, ApprovalDecision, compute_proof_sha256
 from hiveward.runtime.audit import AuditLogger
 from hiveward.runtime.docker_hygiene import (
     ZeroResidueDockerContext,
     cleanup_managed_resources,
     snapshot_docker_state,
 )
+from hiveward.runtime.inspector import TargetInspector
 from hiveward.runtime.llm_client import build_llm_client
 from hiveward.runtime.orchestrator import Orchestrator
-from hiveward.runtime.remediator import RemediationDeniedError, Remediator
 from hiveward.runtime.telemetry import collect_container_telemetry
 from hiveward.soc.dispatcher import StructuredJsonDispatcher, render_markdown_report
+from hiveward.soc.html_report import render_html_report
 
 app = typer.Typer(
     name="hiveward",
-    help="HiveWard: autonomous multi-agent security monitoring and sandbox-verified patching.",
+    help="HiveWard: Zero-Privilege autonomous security monitoring and sandbox-verified runbooks.",
     no_args_is_help=True,
 )
 
@@ -93,6 +93,23 @@ def cleanup(
         raise typer.Exit(code=1) from exc
     finally:
         client.close()
+
+
+@app.command(name="inspect")
+def inspect_target(
+    target: Annotated[
+        str,
+        typer.Option("--target", help="Target container name to inspect read-only via clone."),
+    ],
+) -> None:
+    """Inspect a target container read-only via a disposable clone and emit TargetProfile JSON."""
+    try:
+        with ZeroResidueDockerContext() as hygiene:
+            profile = TargetInspector().inspect(target, hygiene)
+    except DockerException as exc:
+        typer.echo(f"inspect failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(profile.model_dump_json(indent=2))
 
 
 @app.command(name="collect-logs")
@@ -218,7 +235,7 @@ def verify_lab(
         typer.Option("--run-id", help="Run identifier for audit logs and manifest."),
     ] = "lab-verify",
 ) -> None:
-    """Run triage plus clone-only sandbox Dual Verification Gate against the live lab."""
+    """Run triage plus clone inspection and 5-Primitive sandbox verification."""
     if not input_path.is_file():
         typer.echo(f"input file not found: {input_path}", err=True)
         raise typer.Exit(code=1)
@@ -284,122 +301,60 @@ def report(
     ],
     output_path: Annotated[
         Path,
-        typer.Option("--output", help="Path to write Markdown SOC case report."),
+        typer.Option("--output", help="Path to write Markdown or HTML SOC case report."),
     ],
+    report_format: Annotated[
+        str | None,
+        typer.Option("--format", help="Output format: markdown or html (auto-detected from ext)."),
+    ] = None,
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional JSONL audit log to embed in HTML reports."),
+    ] = None,
+    run_id: Annotated[
+        str | None,
+        typer.Option("--run-id", help="Optional run_id filter applied to --audit-log entries."),
+    ] = None,
 ) -> None:
-    """Render an analyst-ready Markdown SOC case report from alerts JSON."""
+    """Render an analyst-ready Markdown or offline HTML SOC case report."""
     if not input_path.is_file():
         typer.echo(f"input file not found: {input_path}", err=True)
         raise typer.Exit(code=1)
     raw = json.loads(input_path.read_text(encoding="utf-8"))
     cards = [SocAlertCard.model_validate(item) for item in raw]
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(render_markdown_report(cards), encoding="utf-8")
-    typer.echo(f"wrote SOC case report ({len(cards)} card(s)) to {output_path}")
 
-
-@app.command()
-def approve(
-    alerts_path: Annotated[
-        Path,
-        typer.Option("--alerts", help="Path to JSON file containing verified SocAlertCard list."),
-    ],
-    alert_id: Annotated[
-        str,
-        typer.Option("--alert-id", help="Alert ID to approve and apply live."),
-    ],
-    approver: Annotated[
-        str,
-        typer.Option("--approver", help="Human operator name approving this action."),
-    ],
-    reason: Annotated[
-        str,
-        typer.Option("--reason", help="Explicit justification for live remediation."),
-    ],
-    backup_dir: Annotated[
-        Path,
-        typer.Option("--backup-dir", help="Directory to store pre-apply SHA-256 backups."),
-    ],
-    audit_log: Annotated[
-        Path | None,
-        typer.Option("--audit-log", help="Optional path to append JSONL audit records."),
-    ] = None,
-    record_out: Annotated[
-        Path | None,
-        typer.Option("--record-out", help="Optional path to write the ApplyRecord JSON."),
-    ] = None,
-) -> None:
-    """Validate human approval and apply a sandbox-verified patch to a live lab target."""
-    if not alerts_path.is_file():
-        typer.echo(f"alerts file not found: {alerts_path}", err=True)
-        raise typer.Exit(code=1)
-
-    raw = json.loads(alerts_path.read_text(encoding="utf-8"))
-    cards = [SocAlertCard.model_validate(item) for item in raw]
-    card = next((c for c in cards if c.alert_id == alert_id), None)
-    if card is None:
-        typer.echo(f"alert not found: {alert_id}", err=True)
-        raise typer.Exit(code=1)
-    if card.patch_proposal is None or card.sandbox_proof is None:
-        typer.echo(f"alert {alert_id} has no verified sandbox proof.", err=True)
-        raise typer.Exit(code=1)
-
-    decision = ApprovalDecision(
-        alert_id=card.alert_id,
-        proposal_id=card.patch_proposal.proposal_id,
-        approved=True,
-        approver=approver,
-        reason=reason,
-        sandbox_proof_sha256=compute_proof_sha256(card.sandbox_proof),
+    fmt = (
+        report_format.lower()
+        if report_format is not None
+        else ("html" if output_path.suffix.lower() == ".html" else "markdown")
     )
-    audit = AuditLogger(audit_log) if audit_log is not None else None
-    remediator = Remediator(audit_logger=audit)
-
-    try:
-        with ZeroResidueDockerContext() as hygiene:
-            apply_record = remediator.apply_approved_card(card, decision, backup_dir, hygiene)
-    except (RemediationDeniedError, DockerException, RuntimeError) as exc:
-        typer.echo(f"approve failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    out_file = record_out or (backup_dir / "apply-record.json")
-    out_file.parent.mkdir(parents=True, exist_ok=True)
-    out_file.write_text(apply_record.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    typer.echo(json.dumps(apply_record.model_dump(mode="json"), indent=2))
-    if not apply_record.applied:
+    if fmt not in {"markdown", "html"}:
+        typer.echo(f"unsupported report format: {fmt} (expected markdown or html)", err=True)
         raise typer.Exit(code=1)
 
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if fmt == "html":
+        audit_entries: list[dict[str, object]] = []
+        if audit_log is not None and audit_log.is_file():
+            for line in audit_log.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry: dict[str, object] = json.loads(line)
+                if run_id is not None:
+                    entry_run_id = entry.get("run_id")
+                    payload_obj = entry.get("payload")
+                    payload_run_id = (
+                        payload_obj.get("run_id") if isinstance(payload_obj, dict) else None
+                    )
+                    if entry_run_id != run_id and payload_run_id != run_id:
+                        continue
+                audit_entries.append(entry)
+        rendered = render_html_report(cards, audit_entries=audit_entries or None)
+    else:
+        rendered = render_markdown_report(cards)
 
-@app.command()
-def rollback(
-    apply_record_path: Annotated[
-        Path,
-        typer.Option("--apply-record", help="Path to ApplyRecord JSON created by approve."),
-    ],
-    audit_log: Annotated[
-        Path | None,
-        typer.Option("--audit-log", help="Optional path to append JSONL audit records."),
-    ] = None,
-) -> None:
-    """Restore a target's pre-apply backup and verify SHA-256 + service availability."""
-    if not apply_record_path.is_file():
-        typer.echo(f"apply record not found: {apply_record_path}", err=True)
-        raise typer.Exit(code=1)
-
-    apply_record = ApplyRecord.model_validate_json(apply_record_path.read_text(encoding="utf-8"))
-    audit = AuditLogger(audit_log) if audit_log is not None else None
-    remediator = Remediator(audit_logger=audit)
-
-    try:
-        with ZeroResidueDockerContext() as hygiene:
-            rb_record = remediator.rollback_target(apply_record, hygiene)
-    except (RemediationDeniedError, DockerException, FileNotFoundError) as exc:
-        typer.echo(f"rollback failed: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    typer.echo(json.dumps(rb_record.model_dump(mode="json"), indent=2))
-    if not rb_record.rolled_back:
-        raise typer.Exit(code=1)
+    output_path.write_text(rendered, encoding="utf-8")
+    typer.echo(f"wrote {fmt.upper()} SOC case report ({len(cards)} card(s)) to {output_path}")
 
 
 if __name__ == "__main__":

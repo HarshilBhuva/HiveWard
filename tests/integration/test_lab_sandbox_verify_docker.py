@@ -1,4 +1,4 @@
-"""End-to-end live Docker integration test for Phase 3 clone-only sandbox verification."""
+"""Live Docker integration test: Clone Inspector -> 5 Primitives -> Auto Availability Gate."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ COMPOSE_FILE = Path(__file__).resolve().parents[2] / "lab" / "docker-compose.yml
 
 
 @pytest.mark.docker
-def test_lab_sandbox_dual_verification_and_zero_residue() -> None:
+def test_lab_generic_primitive_engine_and_zero_residue() -> None:
     client = docker.from_env()
     try:
         baseline = snapshot_docker_state(client)
@@ -77,7 +77,6 @@ def test_lab_sandbox_dual_verification_and_zero_residue() -> None:
                 )
                 assert report["all_passed"] is True
 
-                # Snapshot live target configs BEFORE sandbox run to prove zero live mutation.
                 live_ssh = client.containers.get("hiveward-target-ssh")
                 live_web = client.containers.get("hiveward-target-web")
                 ssh_before = _read_file_from_container(live_ssh, "/etc/ssh/sshd_config")
@@ -98,23 +97,19 @@ def test_lab_sandbox_dual_verification_and_zero_residue() -> None:
                 ssh_alert = next(a for a in alerts if "T1110.001" in a.mitre_attack_ids)
                 assert ssh_alert.remediation_status == "sandbox_verified"
                 assert ssh_alert.sandbox_proof is not None
-                assert ssh_alert.sandbox_proof.security_check_passed is True
-                assert ssh_alert.sandbox_proof.availability_check_passed is True
                 assert ssh_alert.sandbox_proof.verified is True
                 assert ssh_alert.sandbox_proof.sandbox_cleaned is True
                 assert ssh_alert.patch_proposal is not None
-                assert ssh_alert.patch_proposal.config_diff
+                assert any(a.kind == "config_replace" for a in ssh_alert.patch_proposal.actions)
                 assert yaml.safe_load(ssh_alert.patch_proposal.ansible_playbook_yaml)
 
                 web_alert = next(a for a in alerts if "CVE-2021-41773" in a.cve_ids)
                 assert web_alert.remediation_status == "sandbox_verified"
                 assert web_alert.sandbox_proof is not None
-                assert web_alert.sandbox_proof.security_check_passed is True
-                assert web_alert.sandbox_proof.availability_check_passed is True
                 assert web_alert.sandbox_proof.verified is True
                 assert web_alert.sandbox_proof.sandbox_cleaned is True
                 assert web_alert.patch_proposal is not None
-                assert web_alert.patch_proposal.config_diff
+                assert any(a.kind == "config_replace" for a in web_alert.patch_proposal.actions)
                 assert yaml.safe_load(web_alert.patch_proposal.ansible_playbook_yaml)
 
                 pi_alert = next(a for a in alerts if "AML.T0051" in a.mitre_attack_ids)
@@ -122,7 +117,7 @@ def test_lab_sandbox_dual_verification_and_zero_residue() -> None:
                 assert pi_alert.remediation_status == "blocked_by_quarantine"
                 assert pi_alert.sandbox_proof is None
 
-                # Confirm live targets were NEVER mutated by Phase 3 clone-only verification.
+                # Live targets must NEVER be mutated by the Zero-Privilege engine.
                 assert _read_file_from_container(live_ssh, "/etc/ssh/sshd_config") == ssh_before
                 assert (
                     _read_file_from_container(live_web, "/usr/local/apache2/conf/httpd.conf")

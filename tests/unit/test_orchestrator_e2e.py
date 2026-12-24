@@ -97,3 +97,30 @@ def test_webhook_dispatcher_posts_when_enabled() -> None:
     webhook.dispatch(alerts[0])
     assert len(received) == 1
     assert received[0]["cve_ids"] == ["CVE-2021-41773"]
+
+
+def test_alert_card_summary_does_not_duplicate_target_name() -> None:
+    from hiveward.contracts.alerts import Finding, Severity, TelemetryCluster
+    from hiveward.runtime.orchestrator import _build_alert_card
+
+    events = parse_apache_logs(
+        "172.18.0.4 - - [23/Dec/2026:17:00:01 +0000] "
+        '"GET /icons/.%2e/%2e%2e/%2e%2e/%2e%2e/etc/passwd HTTP/1.1" 200 926 "-" "HiveWard/1.0"\n',
+        target_id="hiveward-target-web",
+    )
+    cluster = TelemetryCluster(
+        cluster_id="c-1",
+        category="web_cve_2021_41773",
+        target_id="hiveward-target-web",
+        events=events,
+    )
+    finding = Finding(
+        finding_id="f-1",
+        title="Traversal on hiveward-target-web",
+        summary="Probe detected.",
+        severity=Severity.HIGH,
+        target_id="hiveward-target-web",
+        confidence=0.9,
+    )
+    card = _build_alert_card(finding, cluster)
+    assert card.summary.lower().count("on hiveward-target-web") == 1

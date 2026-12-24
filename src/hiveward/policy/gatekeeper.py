@@ -1,4 +1,4 @@
-"""Allowlist gatekeeper validating findings and PatchProposal actions before execution."""
+"""Generic allowlist gatekeeper enforcing safety invariants across the 5 safe primitives."""
 
 from __future__ import annotations
 
@@ -6,61 +6,61 @@ import re
 from typing import TYPE_CHECKING
 
 from hiveward.contracts.policy import ActionTier, PolicyDecision
+from hiveward.contracts.remediation import (
+    ConfigReplaceAction,
+    FilePermissionsAction,
+    PackageUpgradeAction,
+    PatchProposal,
+    PrimitiveAction,
+    ServiceReloadAction,
+    SysctlSetAction,
+)
 
 if TYPE_CHECKING:
     from hiveward.contracts.alerts import Finding
-    from hiveward.contracts.remediation import PatchAction, PatchProposal
 
 TARGET_PREFIX = "hiveward-target-"
+MAX_ACTIONS_PER_PROPOSAL = 6
+MAX_BLOCK_LINES = 40
 
-_ALLOWED_KINDS: frozenset[str] = frozenset(
-    {
-        "update_package",
-        "write_config",
-        "apply_patch",
-        "restart_service",
-        "set_file_mode",
-        "sshd_harden_config",
-        "apache_restrict_root_directory",
-    }
+_ALLOWED_CONFIG_ROOTS: tuple[str, ...] = (
+    "/etc/",
+    "/usr/local/apache2/conf/",
+    "/usr/local/etc/",
+    "/opt/",
 )
 
-_UNSAFE_VALUE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    (
-        "remote pipe to shell (curl/wget | sh)",
-        re.compile(r"\b(?:curl|wget)\b[^\n]*\|\s*(?:sh|bash|zsh|dash|python3?)\b", re.IGNORECASE),
-    ),
-    (
-        "shell command chaining operator",
-        re.compile(r"(?:;|&&|\|\|)"),
-    ),
-    (
-        "command substitution",
-        re.compile(r"(?:\$\([^)]*\)|`[^`]*`)"),
-    ),
-    (
-        "raw privileged shell invocation",
-        re.compile(r"\b(?:rm\s+-rf\s+/|chmod\s+777\b|mkfs\b|dd\s+if=|nc\s+-e\b)", re.IGNORECASE),
-    ),
-    (
-        "docker daemon escape attempt",
-        re.compile(r"(?:docker\.sock|--privileged|--pid=host|--net=host)", re.IGNORECASE),
-    ),
+_DENIED_PATHS: tuple[str, ...] = (
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/group",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d/",
+    "/root/.ssh/",
+    "/bin/",
+    "/sbin/",
+    "/usr/bin/",
+    "/usr/sbin/",
 )
 
 _PATH_TRAVERSAL_RE = re.compile(r"(?:^|/)\.\.(?:/|$)")
-_ALLOWED_PACKAGE_RE = re.compile(r"^[a-zA-Z0-9._+-]+(?:=[a-zA-Z0-9._:+-]+)?$")
-_ALLOWED_SERVICE_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
-_ALLOWED_FILE_MODE_RE = re.compile(r"^0?[0-7]{3}$")
-_ALLOWED_SSHD_KEYS: frozenset[str] = frozenset(
-    {"PermitRootLogin", "PasswordAuthentication", "MaxAuthTries", "PerSourcePenalties"}
+_PACKAGE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9.+_-]{0,127}$")
+_OCTAL_MODE_RE = re.compile(r"^0?[0-7]{3,4}$")
+_SYSCTL_KEY_RE = re.compile(r"^(?:net|kernel)\.[a-z0-9_]+(?:\.[a-z0-9_]+)+$")
+_SYSCTL_VALUE_RE = re.compile(r"^[0-9]+(?:\s+[0-9]+){0,3}$")
+
+_DANGEROUS_DIRECTIVES_RE = re.compile(
+    r"(?:\bProxyCommand\b|\bForceCommand\b|\bAuthorizedKeysCommand\b|"
+    r"\bExecStart\b|\bIncludeOptional\b|\blua_|\$\(|`|;|&&|\|\||\||\bcurl\b|\bwget\b)",
+    re.IGNORECASE,
 )
 
 
 def can_enter_sandbox(
     finding: Finding, *, required_target_prefix: str = TARGET_PREFIX
 ) -> PolicyDecision:
-    """Determine whether a Finding is permitted to enter automated sandbox patching."""
+    """Determine whether a Finding is permitted to enter automated sandbox verification."""
     reasons: list[str] = []
     if finding.quarantine_enforced:
         reasons.append(
@@ -86,8 +86,28 @@ def can_enter_sandbox(
     )
 
 
+def _validate_managed_path(path: str) -> list[str]:
+    errors: list[str] = []
+    if "\x00" in path:
+        errors.append("Null bytes are forbidden in path.")
+        return errors
+    if _PATH_TRAVERSAL_RE.search(path):
+        errors.append("Path traversal ('..') is forbidden.")
+    if not path.startswith("/"):
+        errors.append("Path must be absolute.")
+    if not any(path.startswith(root) for root in _ALLOWED_CONFIG_ROOTS):
+        errors.append(
+            f"Path '{path}' is outside allowed configuration roots {_ALLOWED_CONFIG_ROOTS}."
+        )
+    for denied in _DENIED_PATHS:
+        if path == denied or path.startswith(denied.rstrip("/") + "/") or path.startswith(denied):
+            errors.append(f"Path '{path}' is explicitly denied by policy.")
+            break
+    return errors
+
+
 class Gatekeeper:
-    """Validates findings and PatchProposal objects against strict allowlists."""
+    """Validates findings and PatchProposal objects composed of the 5 safe primitives."""
 
     def __init__(self, *, required_target_prefix: str = TARGET_PREFIX) -> None:
         self._required_target_prefix = required_target_prefix
@@ -97,7 +117,7 @@ class Gatekeeper:
         return can_enter_sandbox(finding, required_target_prefix=self._required_target_prefix)
 
     def validate_patch_proposal(self, proposal: PatchProposal) -> PolicyDecision:
-        """Alias for ``evaluate`` providing explicit naming for Phase 3 callers."""
+        """Alias for ``evaluate`` providing explicit naming for callers."""
         return self.evaluate(proposal)
 
     def evaluate(self, proposal: PatchProposal) -> PolicyDecision:
@@ -114,8 +134,14 @@ class Gatekeeper:
         if proposal.tier == ActionTier.TIER0_READ:
             reasons.append("Patch proposals cannot execute under TIER0_READ.")
 
+        if len(proposal.actions) > MAX_ACTIONS_PER_PROPOSAL:
+            reasons.append(
+                f"Proposal contains {len(proposal.actions)} actions "
+                f"(exceeds max {MAX_ACTIONS_PER_PROPOSAL})."
+            )
+
         for idx, action in enumerate(proposal.actions):
-            action_label = f"actions[{idx}]({action.kind}:{action.target_path})"
+            action_label = f"actions[{idx}]({action.kind})"
             action_errors = self._validate_action(action)
             if action_errors:
                 rejected.append(action_label)
@@ -134,42 +160,51 @@ class Gatekeeper:
             rejected_actions=rejected,
         )
 
-    def _validate_action(self, action: PatchAction) -> list[str]:
+    def _validate_action(self, action: PrimitiveAction) -> list[str]:
+        if isinstance(action, ConfigReplaceAction):
+            return self._validate_config_replace(action)
+        if isinstance(action, PackageUpgradeAction):
+            return self._validate_package_upgrade(action)
+        if isinstance(action, FilePermissionsAction):
+            return self._validate_file_permissions(action)
+        if isinstance(action, SysctlSetAction):
+            return self._validate_sysctl(action)
+        if isinstance(action, ServiceReloadAction):
+            return []
+        return [f"Unsupported primitive action type: {type(action).__name__}."]
+
+    def _validate_config_replace(self, action: ConfigReplaceAction) -> list[str]:
+        errors = _validate_managed_path(action.path)
+        if "\x00" in action.search_block or "\x00" in action.replace_block:
+            errors.append("Null bytes are forbidden in config blocks.")
+        if len(action.search_block.splitlines()) > MAX_BLOCK_LINES:
+            errors.append(f"search_block exceeds max {MAX_BLOCK_LINES} lines.")
+        if len(action.replace_block.splitlines()) > MAX_BLOCK_LINES:
+            errors.append(f"replace_block exceeds max {MAX_BLOCK_LINES} lines.")
+        match = _DANGEROUS_DIRECTIVES_RE.search(action.replace_block)
+        if match:
+            errors.append(f"Blocked dangerous directive/operator '{match.group(0)}' in replace.")
+        return errors
+
+    def _validate_package_upgrade(self, action: PackageUpgradeAction) -> list[str]:
         errors: list[str] = []
+        for pkg in action.packages:
+            if pkg.startswith("-"):
+                errors.append(f"Package '{pkg}' cannot start with '-'.")
+            elif not _PACKAGE_NAME_RE.match(pkg):
+                errors.append(f"Package '{pkg}' contains disallowed characters.")
+        return errors
 
-        if action.kind not in _ALLOWED_KINDS:
-            errors.append(f"Action kind '{action.kind}' is not allowlisted.")
-            return errors
+    def _validate_file_permissions(self, action: FilePermissionsAction) -> list[str]:
+        errors = _validate_managed_path(action.path)
+        if not _OCTAL_MODE_RE.match(action.mode):
+            errors.append(f"Invalid octal mode '{action.mode}'.")
+        return errors
 
-        if _PATH_TRAVERSAL_RE.search(action.target_path):
-            errors.append("Path traversal ('..') is forbidden in target_path.")
-
-        values_to_scan = [action.target_path, action.value, *action.parameters.values()]
-        if any("\x00" in item for item in values_to_scan):
-            errors.append("Null bytes are forbidden.")
-
-        for label, pattern in _UNSAFE_VALUE_PATTERNS:
-            if any(pattern.search(item) for item in values_to_scan):
-                errors.append(f"Blocked unsafe pattern: {label}.")
-
-        if action.kind == "update_package" and not _ALLOWED_PACKAGE_RE.match(action.value):
-            errors.append("Package specifier contains disallowed characters.")
-        elif action.kind == "restart_service" and not _ALLOWED_SERVICE_RE.match(action.value):
-            errors.append("Service name contains disallowed characters.")
-        elif action.kind == "set_file_mode" and not _ALLOWED_FILE_MODE_RE.match(action.value):
-            errors.append("File mode must be a valid 3-digit octal permission (e.g. 0640).")
-        elif action.kind == "sshd_harden_config":
-            bad_keys = sorted(set(action.parameters) - _ALLOWED_SSHD_KEYS)
-            if bad_keys:
-                errors.append(f"Disallowed sshd directive(s): {bad_keys}.")
-            if action.target_path != "/etc/ssh/sshd_config":
-                errors.append("sshd_harden_config must target '/etc/ssh/sshd_config'.")
-        elif (
-            action.kind == "apache_restrict_root_directory"
-            and action.target_path != "/usr/local/apache2/conf/httpd.conf"
-        ):
-            errors.append(
-                "apache_restrict_root_directory must target '/usr/local/apache2/conf/httpd.conf'."
-            )
-
+    def _validate_sysctl(self, action: SysctlSetAction) -> list[str]:
+        errors: list[str] = []
+        if not _SYSCTL_KEY_RE.match(action.key):
+            errors.append(f"Sysctl key '{action.key}' is not under an allowlisted namespace.")
+        if not _SYSCTL_VALUE_RE.match(action.value):
+            errors.append(f"Sysctl value '{action.value}' contains disallowed characters.")
         return errors

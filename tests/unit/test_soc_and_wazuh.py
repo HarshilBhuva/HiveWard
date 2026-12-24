@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from hiveward.contracts.alerts import Finding, Severity, SocAlertCard
 from hiveward.contracts.policy import ActionTier
-from hiveward.contracts.remediation import PatchAction, PatchProposal, SandboxProof
+from hiveward.contracts.remediation import (
+    ConfigReplaceAction,
+    PatchProposal,
+    SandboxProof,
+    ServiceReloadAction,
+)
 from hiveward.runtime.wazuh_mcp import normalize_wazuh_alerts
 from hiveward.soc.dispatcher import (
     build_discord_payload,
@@ -31,12 +36,18 @@ def _sample_cards() -> list[SocAlertCard]:
         target_id="hiveward-target-web",
         rationale="Restore Require all denied.",
         actions=[
-            PatchAction(
-                kind="apache_restrict_root_directory",
-                target_path="/usr/local/apache2/conf/httpd.conf",
-                value="Require all denied",
+            ConfigReplaceAction(
+                path="/usr/local/apache2/conf/httpd.conf",
+                search_block="Require all granted",
+                replace_block="Require all denied",
+                validator="httpd",
                 description="Restrict root dir",
-            )
+            ),
+            ServiceReloadAction(
+                service="httpd",
+                strategy="graceful",
+                description="Gracefully reload httpd",
+            ),
         ],
         rollback_plan="Restore backup.",
         config_diff="-    Require all granted\n+    Require all denied\n",
@@ -49,9 +60,9 @@ def _sample_cards() -> list[SocAlertCard]:
         passed=True,
         verified=True,
         security_check_passed=True,
-        security_check_detail="HTTP/1.1 403 Forbidden",
+        security_check_detail="Config diff verified in clone, syntax=['httpd'].",
         availability_check_passed=True,
-        availability_check_detail="HTTP/1.1 200 OK",
+        availability_check_detail="status=running, healthcheck=ok, ports=[80]",
         sandbox_cleaned=True,
         diff_sha256="a" * 64,
     )
@@ -99,8 +110,11 @@ def test_render_markdown_report_contains_all_sections() -> None:
     assert "```yaml" in report
     assert "QUARANTINE ENFORCED" in report
     assert "AML.T0051" in report
-    assert "hiveward approve" in report
-    assert "hiveward rollback" in report
+    assert "Human Remediation Runbook (Apply with `sudo`)" in report
+    assert "sudo cp -a /usr/local/apache2/conf/httpd.conf" in report
+    assert "sudo httpd -t" in report
+    assert "--check --diff --become" in report
+    assert "hiveward approve" not in report
 
 
 def test_slack_and_discord_webhook_payloads() -> None:

@@ -107,3 +107,16 @@ def test_quarantine_overrides_compromised_llm_verdict() -> None:
     assert enforced.quarantine_enforced is True
     assert "QUARANTINE OVERRIDE" in enforced.summary
     assert enforced.quarantine_notes
+
+
+def test_analyst_overwrites_duplicate_llm_finding_ids() -> None:
+    pi_events = parse_apache_logs(SAMPLE_APACHE.splitlines()[1], target_id="hiveward-target-web")
+    cluster = MonitorSubagent().run(pi_events)[0]
+    analyst = AnalystSubagent(llm_client=_CompromisedMockLLM())
+
+    first = analyst.run(cluster)
+    second = analyst.run(cluster)
+    assert first.finding_id.startswith("finding-")
+    assert second.finding_id.startswith("finding-")
+    assert first.finding_id != second.finding_id
+    assert first.finding_id != "finding-tricked"
