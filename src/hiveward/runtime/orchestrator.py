@@ -23,6 +23,7 @@ from hiveward.contracts.remediation import (
     PatchProposal,
     SandboxProof,
 )
+from hiveward.contracts.target import TargetProfile
 from hiveward.policy.gatekeeper import Gatekeeper, can_enter_sandbox
 from hiveward.policy.quarantine import enforce_quarantine
 from hiveward.runtime.audit import ArtifactManifest, AuditLogger
@@ -160,6 +161,7 @@ class Orchestrator:
         enable_sandbox: bool,
         hygiene: ZeroResidueDockerContext | None,
         run_id: str,
+        pre_inspected_profiles: dict[str, TargetProfile] | None = None,
     ) -> SocAlertCard:
         eligibility = can_enter_sandbox(finding)
         if not eligibility.allowed:
@@ -186,8 +188,11 @@ class Orchestrator:
         if not enable_sandbox or hygiene is None:
             return _build_alert_card(finding, cluster)
 
-        # 1. Inspect target via read-only disposable clone.
-        profile = self._inspector.inspect(finding.target_id, hygiene, scan_cves=self._scan_cves)
+        # 1. Inspect target via read-only disposable clone (reuse pre-inspected profile if given).
+        if pre_inspected_profiles and finding.target_id in pre_inspected_profiles:
+            profile = pre_inspected_profiles[finding.target_id]
+        else:
+            profile = self._inspector.inspect(finding.target_id, hygiene, scan_cves=self._scan_cves)
         self._audit(
             "target_inspected",
             {
@@ -384,6 +389,7 @@ class Orchestrator:
         enable_sandbox: bool = False,
         hygiene: ZeroResidueDockerContext | None = None,
         run_id: str | None = None,
+        pre_inspected_profiles: dict[str, TargetProfile] | None = None,
     ) -> list[SocAlertCard]:
         """Run Monitor -> Analyst -> Quarantine -> (optional) Inspect + Patch + Sandbox."""
         active_run_id = run_id or uuid.uuid4().hex[:16]
@@ -417,6 +423,7 @@ class Orchestrator:
                 enable_sandbox=enable_sandbox,
                 hygiene=hygiene,
                 run_id=active_run_id,
+                pre_inspected_profiles=pre_inspected_profiles,
             )
             self._dispatcher.dispatch(alert)
             alerts.append(alert)
@@ -463,6 +470,7 @@ class Orchestrator:
         enable_sandbox: bool = False,
         hygiene: ZeroResidueDockerContext | None = None,
         run_id: str | None = None,
+        pre_inspected_profiles: dict[str, TargetProfile] | None = None,
     ) -> list[SocAlertCard]:
         """Synchronous convenience wrapper around ``run_remediation_loop``."""
         return asyncio.run(
@@ -471,6 +479,7 @@ class Orchestrator:
                 enable_sandbox=enable_sandbox,
                 hygiene=hygiene,
                 run_id=run_id,
+                pre_inspected_profiles=pre_inspected_profiles,
             )
         )
 

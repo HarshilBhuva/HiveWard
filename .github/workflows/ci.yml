@@ -3,21 +3,31 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
-  check:
+  static-and-unit:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Set up uv and Python 3.13
-        uses: astral-sh/setup-uv@v5
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
         with:
-          python-version: "3.13"
+          enable-cache: true
 
-      - name: Install dependencies
-        run: uv sync --frozen
+      - name: Install Python 3.13 and dependencies
+        run: uv python install 3.13 && uv sync --frozen
 
       - name: Run static checks, security scan, and unit tests
         run: make check
@@ -25,5 +35,53 @@ jobs:
       - name: Validate ephemeral runner script
         run: bash -n scripts/ephemeral_run.sh
 
-      - name: Validate lab Compose configuration
-        run: docker compose -f lab/docker-compose.yml --profile lite config -q
+      - name: Validate lab Compose configuration (all profiles)
+        run: docker compose -f lab/docker-compose.yml --profile lite --profile blind --profile cve --profile wazuh config -q
+
+  docker-e2e:
+    needs: static-and-unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.13 and dependencies
+        run: uv python install 3.13 && uv sync --frozen
+
+      - name: Check Docker versions
+        run: docker version && docker compose version
+
+      - name: Run lite end-to-end lab workflow
+        env:
+          HIVEWARD_LLM_MODE: heuristic
+        run: make lab-e2e
+
+      - name: Run blind Nginx target hunt workflow
+        env:
+          HIVEWARD_LLM_MODE: heuristic
+        run: make lab-blind
+
+      - name: Run live Docker integration tests
+        env:
+          HIVEWARD_LLM_MODE: heuristic
+        run: .venv/bin/pytest -m docker -v
+
+      - name: Verify exact zero managed Docker residue
+        if: always()
+        run: .venv/bin/hiveward cleanup --verify
+
+      - name: Upload HTML and OCSF reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hiveward-reports
+          retention-days: 14
+          if-no-files-found: warn
+          path: |
+            artifacts/latest/*.html
+            artifacts/latest/*.ocsf.json

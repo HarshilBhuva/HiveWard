@@ -6,7 +6,9 @@ import ast
 from pathlib import Path
 
 AGENTS_DIR = Path(__file__).resolve().parents[2] / "src" / "hiveward" / "agents"
-FORBIDDEN_MODULES = frozenset({"docker", "subprocess", "httpx", "urllib", "requests", "socket"})
+FORBIDDEN_MODULES = frozenset(
+    {"docker", "subprocess", "httpx", "urllib", "requests", "socket", "sqlite3"}
+)
 
 
 def _check_file(path: Path) -> list[str]:

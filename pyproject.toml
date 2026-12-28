@@ -1,6 +1,6 @@
 [project]
 name = "hiveward"
-version = "0.1.0"
+version = "0.2.0"
 description = "Autonomous multi-agent security monitoring, sandbox-verified patching, and SOC alerting platform"
 readme = "README.md"
 authors = [

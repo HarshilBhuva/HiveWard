@@ -60,6 +60,44 @@ services:
       retries: 5
       start_period: 5s
 
+  hiveward-target-cve:
+    profiles: ["cve"]
+    container_name: hiveward-target-cve
+    build:
+      context: ./targets/cve-alpine
+      dockerfile: Dockerfile
+    mem_limit: 256m
+    networks:
+      - hiveward_lab_internal
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=target-cve"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  hiveward-mock-wazuh:
+    profiles: ["wazuh"]
+    container_name: hiveward-mock-wazuh
+    build:
+      context: ./targets/mock-wazuh-mcp
+      dockerfile: Dockerfile
+    mem_limit: 128m
+    networks:
+      - hiveward_lab_internal
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=mock-wazuh-mcp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8090/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
   hiveward-redteam-runner:
     profiles: ["lite"]
     container_name: hiveward-redteam-runner

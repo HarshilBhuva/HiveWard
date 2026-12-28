@@ -35,6 +35,8 @@ from hiveward.runtime.telemetry import (
     parse_apache_logs,
     parse_ssh_logs,
 )
+from hiveward.runtime.watch_state import WatchStateStore, compute_fingerprint
+from hiveward.runtime.watcher import HiveWardWatcher, WatchConfig, WatchCycleResult
 from hiveward.runtime.wazuh_mcp import WazuhMCPClient, normalize_wazuh_alerts
 
 __all__ = [
@@ -47,6 +49,7 @@ __all__ = [
     "DeterministicHeuristicLLMClient",
     "DockerResidueError",
     "DockerSnapshot",
+    "HiveWardWatcher",
     "LLMClientError",
     "OpenAICompatibleLLMClient",
     "Orchestrator",
@@ -54,12 +57,16 @@ __all__ = [
     "SandboxConfig",
     "SandboxRunner",
     "TargetInspector",
+    "WatchConfig",
+    "WatchCycleResult",
+    "WatchStateStore",
     "WazuhMCPClient",
     "ZeroResidueDockerContext",
     "apply_config_replace",
     "build_llm_client",
     "cleanup_managed_resources",
     "collect_container_telemetry",
+    "compute_fingerprint",
     "compute_sha256",
     "compute_unified_diff",
     "detect_package_manager",

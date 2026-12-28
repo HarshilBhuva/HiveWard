@@ -18,6 +18,7 @@ htmlcov/
 
 # Local runtime artifacts
 artifacts/
+state/
 *.jsonl
 .env
 .env.*

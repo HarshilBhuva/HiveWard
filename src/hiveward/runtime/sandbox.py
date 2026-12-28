@@ -127,6 +127,30 @@ def _exec_package_upgrade(container: Any, action: PackageUpgradeAction) -> None:
         raise RuntimeError(f"package_upgrade failed (rc={res.exit_code}): {res.output!r}")
 
 
+def _exec_package_upgrade_with_egress(
+    client: Any,
+    container: Any,
+    action: PackageUpgradeAction,
+) -> None:
+    """Temporarily attach disposable clone to default bridge for OS package repo updates."""
+    bridge_net: Any = None
+    connected = False
+    try:
+        try:
+            bridge_net = client.networks.get("bridge")
+            bridge_net.connect(container)
+            connected = True
+        except (NotFound, APIError, DockerException) as exc:
+            logger.warning("sandbox_bridge_attach_skipped", error=str(exc))
+        _exec_package_upgrade(container, action)
+    finally:
+        if connected and bridge_net is not None:
+            try:
+                bridge_net.disconnect(container, force=True)
+            except (NotFound, APIError, DockerException) as exc:
+                logger.warning("sandbox_bridge_detach_failed", error=str(exc))
+
+
 def _exec_file_permissions(container: Any, action: FilePermissionsAction) -> None:
     res = container.exec_run(["chmod", action.mode, action.path])
     if res.exit_code != 0:
@@ -323,7 +347,7 @@ class SandboxRunner:
                     if action.replace_block not in verify_text:
                         replaced_checks_ok = False
                 elif isinstance(action, PackageUpgradeAction):
-                    _exec_package_upgrade(clone_container, action)
+                    _exec_package_upgrade_with_egress(client, clone_container, action)
                 elif isinstance(action, FilePermissionsAction):
                     _exec_file_permissions(clone_container, action)
                 elif isinstance(action, SysctlSetAction):

@@ -49,8 +49,8 @@ def test_services_never_publish_ports_and_are_managed_and_bounded() -> None:
     for name, cfg in services.items():
         assert "ports" not in cfg, f"Service '{name}' must NOT publish host ports"
         profiles = set(cfg.get("profiles", []))
-        assert profiles & {"lite", "blind"}, (
-            f"Service '{name}' must belong to 'lite' or 'blind' profile"
+        assert profiles & {"lite", "blind", "cve", "wazuh"}, (
+            f"Service '{name}' must belong to 'lite', 'blind', 'cve', or 'wazuh' profile"
         )
         assert cfg.get("mem_limit"), f"Service '{name}' must set mem_limit"
         labels = _labels_to_dict(cfg.get("labels"))
@@ -58,7 +58,7 @@ def test_services_never_publish_ports_and_are_managed_and_bounded() -> None:
             f"Service '{name}' must carry hiveward.managed=true"
         )
 
-        if "redteam" not in name:
+        if "redteam" not in name and "mock-wazuh" not in name:
             assert name.startswith("hiveward-target-"), (
                 f"Target service '{name}' must start with 'hiveward-target-'"
             )

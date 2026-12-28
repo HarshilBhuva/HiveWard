@@ -38,7 +38,7 @@ cleanup_and_verify() {
 
   # Tear down any compose stack created under lab/docker-compose.yml (best-effort).
   if [[ -f "lab/docker-compose.yml" ]]; then
-    docker compose -f lab/docker-compose.yml --profile lite down --volumes --remove-orphans --rmi all >/dev/null 2>&1 || true
+    docker compose -f lab/docker-compose.yml --profile lite --profile blind --profile cve --profile wazuh down --volumes --remove-orphans --rmi all >/dev/null 2>&1 || true
   fi
 
   # Remove any temporary BuildKit builder created by this wrapper (isolated build cache).

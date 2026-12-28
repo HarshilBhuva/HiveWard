@@ -1,10 +1,12 @@
 """Command-line interface for HiveWard (strictly Zero-Privilege)."""
 
 import json
+import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 import docker
+import httpx
 import typer
 from docker.errors import DockerException
 
@@ -22,8 +24,11 @@ from hiveward.runtime.orchestrator import Orchestrator
 from hiveward.runtime.sandbox import SandboxRunner
 from hiveward.runtime.telemetry import collect_container_telemetry
 from hiveward.runtime.trivy import TrivyScanner
+from hiveward.runtime.watcher import HiveWardWatcher, WatchConfig
 from hiveward.soc.dispatcher import StructuredJsonDispatcher, render_markdown_report
+from hiveward.soc.gitops import GitHubPRPublisher, GitOpsRefusedError, build_gitops_bundle
 from hiveward.soc.html_report import render_html_report
+from hiveward.soc.ocsf import render_ocsf_findings
 
 app = typer.Typer(
     name="hiveward",
@@ -313,6 +318,10 @@ def hunt(
         Path | None,
         typer.Option("--markdown", help="Optional path to write Markdown SOC case report."),
     ] = None,
+    ocsf_path: Annotated[
+        Path | None,
+        typer.Option("--ocsf", help="Optional path to write OCSF Detection Finding JSON."),
+    ] = None,
     audit_log: Annotated[
         Path | None,
         typer.Option("--audit-log", help="Optional path to append JSONL audit logs."),
@@ -390,6 +399,7 @@ def hunt(
                 enable_sandbox=True,
                 hygiene=hygiene,
                 run_id=run_id,
+                pre_inspected_profiles={target: profile},
             )
     except DockerException as exc:
         typer.echo(f"hunt docker error: {exc}", err=True)
@@ -411,6 +421,13 @@ def hunt(
         html_path.parent.mkdir(parents=True, exist_ok=True)
         html_path.write_text(
             render_html_report(alerts, audit_entries=audit_entries or None),
+            encoding="utf-8",
+        )
+
+    if ocsf_path is not None:
+        ocsf_path.parent.mkdir(parents=True, exist_ok=True)
+        ocsf_path.write_text(
+            json.dumps(render_ocsf_findings(alerts), indent=2) + "\n",
             encoding="utf-8",
         )
 
@@ -446,11 +463,14 @@ def report(
     ],
     output_path: Annotated[
         Path,
-        typer.Option("--output", help="Path to write Markdown or HTML SOC case report."),
+        typer.Option("--output", help="Path to write Markdown, HTML, or OCSF SOC case report."),
     ],
     report_format: Annotated[
         str | None,
-        typer.Option("--format", help="Output format: markdown or html (auto-detected from ext)."),
+        typer.Option(
+            "--format",
+            help="Output format: markdown, html, or ocsf (auto-detected from extension).",
+        ),
     ] = None,
     audit_log: Annotated[
         Path | None,
@@ -460,21 +480,32 @@ def report(
         str | None,
         typer.Option("--run-id", help="Optional run_id filter applied to --audit-log entries."),
     ] = None,
+    title: Annotated[
+        str | None,
+        typer.Option("--title", help="Optional custom title for HTML SOC case reports."),
+    ] = None,
 ) -> None:
-    """Render an analyst-ready Markdown or offline HTML SOC case report."""
+    """Render an analyst-ready Markdown, offline HTML, or OCSF Detection Finding report."""
     if not input_path.is_file():
         typer.echo(f"input file not found: {input_path}", err=True)
         raise typer.Exit(code=1)
     raw = json.loads(input_path.read_text(encoding="utf-8"))
     cards = [SocAlertCard.model_validate(item) for item in raw]
 
-    fmt = (
-        report_format.lower()
-        if report_format is not None
-        else ("html" if output_path.suffix.lower() == ".html" else "markdown")
-    )
-    if fmt not in {"markdown", "html"}:
-        typer.echo(f"unsupported report format: {fmt} (expected markdown or html)", err=True)
+    if report_format is not None:
+        fmt = report_format.lower()
+    elif output_path.suffix.lower() == ".html":
+        fmt = "html"
+    elif output_path.name.lower().endswith(".ocsf.json") or output_path.suffix.lower() == ".json":
+        fmt = "ocsf"
+    else:
+        fmt = "markdown"
+
+    if fmt not in {"markdown", "html", "ocsf"}:
+        typer.echo(
+            f"unsupported report format: {fmt} (expected markdown, html, or ocsf)",
+            err=True,
+        )
         raise typer.Exit(code=1)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,12 +525,179 @@ def report(
                     if entry_run_id != run_id and payload_run_id != run_id:
                         continue
                 audit_entries.append(entry)
-        rendered = render_html_report(cards, audit_entries=audit_entries or None)
+        rendered = render_html_report(
+            cards,
+            audit_entries=audit_entries or None,
+            title=title or "HiveWard SOC Case Dashboard",
+        )
+    elif fmt == "ocsf":
+        rendered = json.dumps(render_ocsf_findings(cards), indent=2) + "\n"
     else:
         rendered = render_markdown_report(cards)
 
     output_path.write_text(rendered, encoding="utf-8")
     typer.echo(f"wrote {fmt.upper()} SOC case report ({len(cards)} card(s)) to {output_path}")
+
+
+@app.command()
+def watch(
+    source: Annotated[
+        Literal["docker", "wazuh"],
+        typer.Option("--source", help="Telemetry source: docker or wazuh."),
+    ] = "docker",
+    interval: Annotated[
+        float,
+        typer.Option("--interval", help="Polling interval in seconds."),
+    ] = 15.0,
+    cooldown_minutes: Annotated[
+        int,
+        typer.Option("--cooldown-minutes", help="Deduplication cooldown window per cluster."),
+    ] = 30,
+    max_concurrent: Annotated[
+        int,
+        typer.Option("--max-concurrent", help="Max concurrent stateless hunts (1..4)."),
+    ] = 2,
+    max_llm_calls_per_hour: Annotated[
+        int,
+        typer.Option("--max-llm-calls-per-hour", help="Hourly LLM budget cap."),
+    ] = 30,
+    state_db: Annotated[
+        Path,
+        typer.Option("--state-db", help="SQLite WAL state DB path."),
+    ] = Path("state/watch.db"),
+    out_dir: Annotated[
+        Path,
+        typer.Option("--out-dir", help="Output directory for watch cycle reports."),
+    ] = Path("artifacts/watch"),
+    mode: Annotated[
+        Literal["heuristic", "llm"],
+        typer.Option("--mode", help="LLM backend mode: heuristic or llm."),
+    ] = "heuristic",
+    scan_cves: Annotated[
+        bool,
+        typer.Option("--scan-cves/--no-scan-cves", help="Enable Trivy CVE scanning."),
+    ] = False,
+    once: Annotated[
+        bool,
+        typer.Option("--once", help="Run a single polling cycle and exit."),
+    ] = False,
+    wazuh_url: Annotated[
+        str | None,
+        typer.Option("--wazuh-url", help="Read-only Wazuh MCP endpoint URL."),
+    ] = None,
+    wazuh_token: Annotated[
+        str | None,
+        typer.Option("--wazuh-token", help="Bearer token for Wazuh MCP."),
+    ] = None,
+    webhook_url: Annotated[
+        str | None,
+        typer.Option("--webhook-url", help="Optional SOC webhook dispatch URL."),
+    ] = None,
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional JSONL audit log path."),
+    ] = None,
+) -> None:
+    """Run the event-driven zero-privilege watcher daemon (read-only telemetry + clone verify)."""
+    cfg = WatchConfig(
+        source=source,
+        interval_seconds=interval,
+        cooldown_minutes=cooldown_minutes,
+        max_concurrent_hunts=max_concurrent,
+        max_llm_calls_per_hour=max_llm_calls_per_hour,
+        state_db=state_db,
+        out_dir=out_dir,
+        mode=mode,
+        scan_cves=scan_cves,
+        max_cycles=1 if once else None,
+        wazuh_url=wazuh_url,
+        wazuh_token=wazuh_token,
+        webhook_url=webhook_url,
+        audit_log=audit_log,
+    )
+    watcher = HiveWardWatcher(cfg)
+    results = watcher.run_sync()
+    for res in results:
+        typer.echo(
+            f"cycle={res.cycle_number} id={res.cycle_id} events={res.events_fetched} "
+            f"clusters={res.clusters_total} hunts={res.hunts_executed} "
+            f"skip_cooldown={res.clusters_skipped_cooldown} "
+            f"skip_budget={res.clusters_skipped_budget} "
+            f"alerts={res.alerts_dispatched}"
+        )
+
+
+@app.command(name="open-pr")
+def open_pr(
+    alerts_path: Annotated[
+        Path,
+        typer.Option("--alerts", help="Path to JSON file containing SocAlertCard list."),
+    ],
+    alert_id: Annotated[
+        str,
+        typer.Option("--alert-id", help="Alert ID to compile into a GitOps PR bundle."),
+    ],
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="GitHub repository (owner/name) for --execute."),
+    ] = None,
+    base: Annotated[
+        str,
+        typer.Option("--base", help="Base branch for the remediation PR."),
+    ] = "main",
+    execute: Annotated[
+        bool,
+        typer.Option(
+            "--execute/--dry-run",
+            help="Write dry-run bundle locally (default) or publish PR to GitHub.",
+        ),
+    ] = False,
+    bundle_out: Annotated[
+        Path,
+        typer.Option("--bundle-out", help="Directory to write dry-run GitOps bundle files."),
+    ] = Path("artifacts/gitops-pr"),
+) -> None:
+    """Compile a sandbox-verified alert into a Zero-Privilege GitOps PR handoff."""
+    if not alerts_path.is_file():
+        typer.echo(f"alerts file not found: {alerts_path}", err=True)
+        raise typer.Exit(code=1)
+
+    raw = json.loads(alerts_path.read_text(encoding="utf-8"))
+    cards = [SocAlertCard.model_validate(item) for item in raw]
+    card = next((c for c in cards if c.alert_id == alert_id), None)
+    if card is None:
+        typer.echo(f"alert_id not found: {alert_id}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        bundle = build_gitops_bundle(card, base_branch=base)
+    except GitOpsRefusedError as exc:
+        typer.echo(f"open-pr refused: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    publisher = GitHubPRPublisher()
+    if not execute:
+        manifest_path = publisher.write_dry_run_bundle(bundle, bundle_out)
+        typer.echo(f"dry-run bundle written to: {manifest_path}")
+        typer.echo(f"branch: {bundle.branch_name}")
+        typer.echo(f"playbook: {bundle.playbook_path}")
+        typer.echo(f"proof: {bundle.proof_path} (sha256={bundle.proof_sha256})")
+        return
+
+    if not repo:
+        typer.echo("--repo owner/name is required when using --execute", err=True)
+        raise typer.Exit(code=1)
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if not token:
+        typer.echo("GITHUB_TOKEN environment variable is required when using --execute", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        pr_url = publisher.publish_github_pr(bundle, repo=repo, token=token)
+    except httpx.HTTPError as exc:
+        typer.echo(f"open-pr GitHub API error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"opened PR: {pr_url}")
 
 
 if __name__ == "__main__":

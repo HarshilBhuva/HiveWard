@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess  # nosec B404
 import tempfile
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 DEFAULT_TRIVY_IMAGE = "aquasec/trivy:0.58.1"
-DEFAULT_TRIVY_TIMEOUT_SECONDS = 120
+DEFAULT_TRIVY_TIMEOUT_SECONDS = 180
 _ALLOWED_SEVERITIES = frozenset({"HIGH", "CRITICAL"})
 
 
@@ -122,6 +123,7 @@ class TrivyScanner:
         self.enabled = enabled
         self._timeout_seconds = timeout_seconds
         self._trivy_image = trivy_image
+        self._cache_tmpdir = tempfile.TemporaryDirectory(prefix="hiveward-trivy-cache-")
 
     def scan_image(
         self,
@@ -190,6 +192,7 @@ class TrivyScanner:
         repo, _, tag = self._trivy_image.partition(":")
         effective_tag = tag or "latest"
 
+        logger.info("trivy_pulling_image", image=self._trivy_image)
         try:
             hygiene.pull_image(repo, tag=effective_tag)
         except DockerException as exc:
@@ -199,6 +202,8 @@ class TrivyScanner:
 
         container_name = f"hiveward-trivy-{uuid.uuid4().hex[:8]}"
         container: Any = None
+        cache_dir = Path(self._cache_tmpdir.name)
+        logger.info("trivy_scanning_image", container=container_name, image=self._trivy_image)
         try:
             container = client.containers.create(
                 self._trivy_image,
@@ -213,11 +218,15 @@ class TrivyScanner:
                     "--ignore-unfixed",
                     "--quiet",
                     "--cache-dir",
-                    "/tmp/trivy-cache",  # noqa: S108 # nosec B108
+                    "/trivy-cache",
                 ],
                 name=container_name,
-                mem_limit="512m",
-                volumes={str(tar_dir): {"bind": "/scan", "mode": "ro"}},
+                mem_limit="1536m",
+                user=f"{os.getuid()}:{os.getgid()}",
+                volumes={
+                    str(tar_dir): {"bind": "/scan", "mode": "ro"},
+                    str(cache_dir): {"bind": "/trivy-cache", "mode": "rw"},
+                },
                 labels=hygiene.labels({"hiveward.component": "trivy"}),
             )
             container.start()

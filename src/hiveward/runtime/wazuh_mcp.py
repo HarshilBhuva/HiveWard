@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -87,7 +88,13 @@ class WazuhMCPClient:
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
 
-        with httpx.Client(timeout=self._timeout_seconds, transport=self._transport) as client:
+        host = (urlparse(self._base_url).hostname or "").lower()
+        is_loopback = host in {"127.0.0.1", "localhost", "::1"}
+        with httpx.Client(
+            timeout=self._timeout_seconds,
+            transport=self._transport,
+            trust_env=not is_loopback,
+        ) as client:
             response = client.get(
                 f"{self._base_url}/alerts",
                 params={"limit": limit},
