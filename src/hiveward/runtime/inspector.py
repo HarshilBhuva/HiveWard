@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import posixpath
 import tarfile
 import uuid
 from typing import TYPE_CHECKING, Any
@@ -11,8 +12,14 @@ from typing import TYPE_CHECKING, Any
 import structlog
 from docker.errors import APIError, DockerException, NotFound
 
-from hiveward.contracts.target import DiscoveredConfig, PackageManager, TargetProfile
+from hiveward.contracts.target import (
+    DiscoveredConfig,
+    DiscoveredCVE,
+    PackageManager,
+    TargetProfile,
+)
 from hiveward.policy.sanitizer import sanitize_text
+from hiveward.runtime.trivy import TrivyScanError, TrivyScanner
 
 if TYPE_CHECKING:
     from hiveward.runtime.docker_hygiene import ZeroResidueDockerContext
@@ -27,6 +34,11 @@ CANDIDATE_CONFIG_PATHS: tuple[str, ...] = (
     "/etc/apache2/apache2.conf",
     "/etc/nginx/nginx.conf",
     "/etc/redis/redis.conf",
+)
+
+CANDIDATE_CONFIG_DIRS: tuple[str, ...] = (
+    "/etc/nginx/conf.d",
+    "/etc/nginx/http.d",
 )
 
 
@@ -117,6 +129,34 @@ def _read_full_container_file(container: Any, path: str) -> str | None:
     return _read_container_file(container, path, max_bytes=262_144)
 
 
+def _read_container_conf_dir(container: Any, dir_path: str) -> list[tuple[str, str]]:
+    """Read all ``*.conf`` files directly inside ``dir_path`` from a container archive."""
+    try:
+        stream, _stat = container.get_archive(dir_path)
+    except (NotFound, APIError, DockerException):
+        return []
+    buf = io.BytesIO()
+    for chunk in stream:
+        buf.write(chunk)
+    buf.seek(0)
+    results: list[tuple[str, str]] = []
+    try:
+        with tarfile.open(fileobj=buf, mode="r:*") as tar:
+            for member in sorted(tar.getmembers(), key=lambda m: m.name):
+                if not member.isfile() or not member.name.endswith(".conf"):
+                    continue
+                extracted = tar.extractfile(member)
+                if extracted is None:
+                    continue
+                rel = posixpath.basename(member.name)
+                full_path = posixpath.join(dir_path, rel)
+                raw = extracted.read(262_144)
+                results.append((full_path, raw.decode("utf-8", errors="replace")))
+    except (tarfile.TarError, OSError):
+        return []
+    return results
+
+
 def _extract_healthcheck_cmd(target_attrs: dict[str, Any]) -> list[str] | None:
     config = target_attrs.get("Config")
     if not isinstance(config, dict):
@@ -143,10 +183,19 @@ def _decode_exec_output(output: Any) -> str:
 class TargetInspector:
     """Inspects a target container via a disposable clone and returns a TargetProfile."""
 
+    def __init__(
+        self,
+        *,
+        trivy_scanner: TrivyScanner | None = None,
+    ) -> None:
+        self._trivy_scanner = trivy_scanner
+
     def inspect(
         self,
         target_name: str,
         hygiene: ZeroResidueDockerContext,
+        *,
+        scan_cves: bool = False,
     ) -> TargetProfile:
         """Snapshot and inspect ``target_name`` without mutating the live container."""
         client = hygiene.docker_client
@@ -196,11 +245,16 @@ class TargetInspector:
                 labels=hygiene.labels({"hiveward.component": "inspector"}),
             )
 
-            os_release = _read_container_file(clone_container, "/etc/os-release") or ""
+            os_release = (
+                _read_container_file(clone_container, "/etc/os-release")
+                or _read_container_file(clone_container, "/usr/lib/os-release")
+                or ""
+            )
             os_id, os_version = parse_os_release(os_release)
             pkg_mgr = detect_package_manager(os_id)
 
             discovered: list[DiscoveredConfig] = []
+            seen_paths: set[str] = set()
             for cfg_path in CANDIDATE_CONFIG_PATHS:
                 content = _read_full_container_file(clone_container, cfg_path)
                 if content is None:
@@ -210,6 +264,33 @@ class TargetInspector:
                 sanitized_excerpt = sanitize_text(content[:4_096], source=cfg_path).wrapped_text
                 excerpt = sanitized_excerpt[:MAX_CONFIG_BYTES]
                 discovered.append(DiscoveredConfig(path=cfg_path, sha256=digest, excerpt=excerpt))
+                seen_paths.add(cfg_path)
+
+            for cfg_dir in CANDIDATE_CONFIG_DIRS:
+                for cfg_path, content in _read_container_conf_dir(clone_container, cfg_dir):
+                    if cfg_path in seen_paths:
+                        continue
+                    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+                    sanitized_excerpt = sanitize_text(content[:4_096], source=cfg_path).wrapped_text
+                    excerpt = sanitized_excerpt[:MAX_CONFIG_BYTES]
+                    discovered.append(
+                        DiscoveredConfig(path=cfg_path, sha256=digest, excerpt=excerpt)
+                    )
+                    seen_paths.add(cfg_path)
+
+            cves: list[DiscoveredCVE] = []
+            trivy_scanned = False
+            if scan_cves:
+                scanner = self._trivy_scanner or TrivyScanner()
+                try:
+                    cves = scanner.scan_image(snapshot_image_id, hygiene)
+                    trivy_scanned = True
+                except TrivyScanError as exc:
+                    logger.warning(
+                        "inspector_trivy_scan_failed",
+                        target=target_name,
+                        error=str(exc),
+                    )
 
             return TargetProfile(
                 target_id=target_name,
@@ -220,6 +301,8 @@ class TargetInspector:
                 processes=processes,
                 healthcheck_cmd=healthcheck_cmd,
                 discovered_configs=discovered,
+                cves=cves,
+                trivy_scanned=trivy_scanned,
             )
         finally:
             if clone_container is not None:

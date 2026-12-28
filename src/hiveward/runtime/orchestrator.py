@@ -17,7 +17,12 @@ from hiveward.contracts.alerts import (
     TelemetryCluster,
     TelemetryEvent,
 )
-from hiveward.contracts.remediation import PatchProposal, SandboxProof
+from hiveward.contracts.remediation import (
+    AttemptFeedback,
+    FeedbackStage,
+    PatchProposal,
+    SandboxProof,
+)
 from hiveward.policy.gatekeeper import Gatekeeper, can_enter_sandbox
 from hiveward.policy.quarantine import enforce_quarantine
 from hiveward.runtime.audit import ArtifactManifest, AuditLogger
@@ -89,6 +94,8 @@ class Orchestrator:
         inspector: TargetInspector | None = None,
         sandbox_runner: SandboxRunner | None = None,
         max_concurrency: int = 3,
+        max_remediation_attempts: int = 2,
+        scan_cves: bool = False,
     ) -> None:
         self._llm_client = llm_client or build_llm_client()
         self._dispatcher: AlertDispatcher = dispatcher or StructuredJsonDispatcher()
@@ -97,6 +104,8 @@ class Orchestrator:
         self._inspector = inspector or TargetInspector()
         self._sandbox_runner = sandbox_runner or SandboxRunner(gatekeeper=self._gatekeeper)
         self._max_concurrency = max(1, max_concurrency)
+        self._max_remediation_attempts = min(max(1, max_remediation_attempts), 2)
+        self._scan_cves = scan_cves
 
     def _audit(self, event_type: str, payload: dict[str, object], *, run_id: str) -> None:
         if self._audit_logger is not None:
@@ -178,7 +187,7 @@ class Orchestrator:
             return _build_alert_card(finding, cluster)
 
         # 1. Inspect target via read-only disposable clone.
-        profile = self._inspector.inspect(finding.target_id, hygiene)
+        profile = self._inspector.inspect(finding.target_id, hygiene, scan_cves=self._scan_cves)
         self._audit(
             "target_inspected",
             {
@@ -188,69 +197,170 @@ class Orchestrator:
                 "package_manager": profile.package_manager,
                 "listening_tcp_ports": profile.listening_tcp_ports,
                 "config_count": len(profile.discovered_configs),
+                "trivy_scanned": profile.trivy_scanned,
+                "cve_count": len(profile.cves),
             },
             run_id=run_id,
         )
 
-        # 2. Spawn fresh ephemeral PatchSubagent grounded in the discovered TargetProfile.
-        patcher = PatchSubagent(llm_client=self._llm_client)
-        proposal = patcher.run(finding, profile)
-        self._audit(
-            "patch_proposed",
-            {
-                "finding_id": finding.finding_id,
-                "proposal_id": proposal.proposal_id,
-                "target_id": proposal.target_id,
-                "action_kinds": [a.kind for a in proposal.actions],
-            },
-            run_id=run_id,
-        )
+        # 2. Bounded self-correction remediation loop (hard-capped at max 2 attempts).
+        feedback: AttemptFeedback | None = None
+        attempt_notes: list[str] = []
+        last_proposal: PatchProposal | None = None
+        last_proof: SandboxProof | None = None
 
-        # 3. Validate primitives strictly via Gatekeeper v2.
-        decision = self._gatekeeper.validate_patch_proposal(proposal)
-        if not decision.allowed:
+        for attempt in range(1, self._max_remediation_attempts + 1):
+            patcher = PatchSubagent(llm_client=self._llm_client)
+            proposal = patcher.run(finding, profile, feedback=feedback)
+            last_proposal = proposal
             self._audit(
-                "remediation_blocked",
+                "patch_proposed",
                 {
                     "finding_id": finding.finding_id,
                     "proposal_id": proposal.proposal_id,
-                    "status": "blocked_by_policy",
-                    "reasons": decision.reasons,
+                    "target_id": proposal.target_id,
+                    "action_kinds": [a.kind for a in proposal.actions],
+                    "attempt": attempt,
                 },
                 run_id=run_id,
             )
-            return _build_alert_card(
-                finding,
-                cluster,
-                patch_proposal=proposal,
-                remediation_status="blocked_by_policy",
-                verification_status="blocked_by_policy",
-            )
 
-        # 4. Verify primitives inside a disposable clone with Auto-Derived Availability Gate.
-        proof = self._sandbox_runner.verify_proposal(proposal, profile, hygiene)
-        proposal_with_diff = proposal.model_copy(update={"config_diff": proof.config_diff})
-        rem_status: RemediationStatus = "sandbox_verified" if proof.verified else "sandbox_failed"
+            # 3. Validate primitives strictly via Gatekeeper v2.
+            decision = self._gatekeeper.validate_patch_proposal(proposal)
+            if not decision.allowed:
+                reason = "; ".join(decision.reasons) or "Policy rejected proposal."
+                note = f"Attempt {attempt} blocked by gatekeeper: {reason}"
+                attempt_notes.append(note)
+                if attempt < self._max_remediation_attempts:
+                    feedback = AttemptFeedback(
+                        attempt=attempt,
+                        stage="gatekeeper",
+                        reason=reason[:2_048],
+                    )
+                    self._audit(
+                        "remediation_retry_scheduled",
+                        {
+                            "finding_id": finding.finding_id,
+                            "proposal_id": proposal.proposal_id,
+                            "attempt": attempt,
+                            "next_attempt": attempt + 1,
+                            "stage": "gatekeeper",
+                            "reason": reason[:512],
+                        },
+                        run_id=run_id,
+                    )
+                    continue
+                self._audit(
+                    "remediation_blocked",
+                    {
+                        "finding_id": finding.finding_id,
+                        "proposal_id": proposal.proposal_id,
+                        "status": "blocked_by_policy",
+                        "reasons": decision.reasons,
+                        "attempts_used": attempt,
+                    },
+                    run_id=run_id,
+                )
+                return _build_alert_card(
+                    finding,
+                    cluster,
+                    patch_proposal=proposal,
+                    remediation_status="blocked_by_policy",
+                    verification_status="blocked_by_policy",
+                )
+
+            # 4. Verify primitives inside a disposable clone with Security + Availability Gates.
+            raw_proof = self._sandbox_runner.verify_proposal(proposal, profile, hygiene)
+            proof = raw_proof.model_copy(
+                update={
+                    "attempts_used": attempt,
+                    "attempt_notes": list(attempt_notes),
+                }
+            )
+            last_proof = proof
+            proposal_with_diff = proposal.model_copy(update={"config_diff": proof.config_diff})
+
+            if proof.verified:
+                self._audit(
+                    "sandbox_verified",
+                    {
+                        "finding_id": finding.finding_id,
+                        "proposal_id": proposal.proposal_id,
+                        "proof_id": proof.proof_id,
+                        "attempts_used": proof.attempts_used,
+                        "security_check_passed": proof.security_check_passed,
+                        "availability_check_passed": proof.availability_check_passed,
+                        "sandbox_cleaned": proof.sandbox_cleaned,
+                        "diff_sha256": proof.diff_sha256,
+                        "fixed_cve_ids": proof.fixed_cve_ids,
+                        "introduced_cve_ids": proof.introduced_cve_ids,
+                    },
+                    run_id=run_id,
+                )
+                return _build_alert_card(
+                    finding,
+                    cluster,
+                    patch_proposal=proposal_with_diff,
+                    sandbox_proof=proof,
+                    remediation_status="sandbox_verified",
+                    verification_status="sandbox_verified",
+                )
+
+            fail_stage: FeedbackStage = (
+                "security_gate" if not proof.security_check_passed else "availability_gate"
+            )
+            fail_reason = (
+                proof.security_check_detail
+                if not proof.security_check_passed
+                else proof.availability_check_detail
+            )
+            note = f"Attempt {attempt} failed {fail_stage}: {fail_reason}"
+            attempt_notes.append(note)
+            if attempt < self._max_remediation_attempts:
+                feedback = AttemptFeedback(
+                    attempt=attempt,
+                    stage=fail_stage,
+                    reason=fail_reason[:2_048],
+                    validator_stderr=proof.stdout_excerpt[:2_048],
+                )
+                self._audit(
+                    "remediation_retry_scheduled",
+                    {
+                        "finding_id": finding.finding_id,
+                        "proposal_id": proposal.proposal_id,
+                        "attempt": attempt,
+                        "next_attempt": attempt + 1,
+                        "stage": fail_stage,
+                        "reason": fail_reason[:512],
+                    },
+                    run_id=run_id,
+                )
+                continue
+
+        assert last_proposal is not None and last_proof is not None
+        final_proposal = last_proposal.model_copy(update={"config_diff": last_proof.config_diff})
+        final_proof = last_proof.model_copy(update={"attempt_notes": list(attempt_notes)})
         self._audit(
-            rem_status,
+            "sandbox_failed",
             {
                 "finding_id": finding.finding_id,
-                "proposal_id": proposal.proposal_id,
-                "proof_id": proof.proof_id,
-                "security_check_passed": proof.security_check_passed,
-                "availability_check_passed": proof.availability_check_passed,
-                "sandbox_cleaned": proof.sandbox_cleaned,
-                "diff_sha256": proof.diff_sha256,
+                "proposal_id": final_proposal.proposal_id,
+                "proof_id": final_proof.proof_id,
+                "attempts_used": final_proof.attempts_used,
+                "security_check_passed": final_proof.security_check_passed,
+                "availability_check_passed": final_proof.availability_check_passed,
+                "sandbox_cleaned": final_proof.sandbox_cleaned,
+                "diff_sha256": final_proof.diff_sha256,
             },
             run_id=run_id,
         )
         return _build_alert_card(
             finding,
             cluster,
-            patch_proposal=proposal_with_diff,
-            sandbox_proof=proof,
-            remediation_status=rem_status,
-            verification_status=rem_status,
+            patch_proposal=final_proposal,
+            sandbox_proof=final_proof,
+            remediation_status="sandbox_failed",
+            verification_status="sandbox_failed",
         )
 
     async def run_triage(

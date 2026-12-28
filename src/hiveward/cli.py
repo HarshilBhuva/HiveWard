@@ -19,7 +19,9 @@ from hiveward.runtime.docker_hygiene import (
 from hiveward.runtime.inspector import TargetInspector
 from hiveward.runtime.llm_client import build_llm_client
 from hiveward.runtime.orchestrator import Orchestrator
+from hiveward.runtime.sandbox import SandboxRunner
 from hiveward.runtime.telemetry import collect_container_telemetry
+from hiveward.runtime.trivy import TrivyScanner
 from hiveward.soc.dispatcher import StructuredJsonDispatcher, render_markdown_report
 from hiveward.soc.html_report import render_html_report
 
@@ -291,6 +293,149 @@ def verify_lab(
             f"{avail}"
         )
     typer.echo(f"\nwrote {len(alerts)} verified SOC alert card(s) to {output_path}")
+
+
+@app.command()
+def hunt(
+    target: Annotated[
+        str,
+        typer.Option("--target", help="Target container name (hiveward-target-*)."),
+    ],
+    output_path: Annotated[
+        Path | None,
+        typer.Option("--output", help="Optional path to write SocAlertCard JSON output."),
+    ] = None,
+    html_path: Annotated[
+        Path | None,
+        typer.Option("--html", help="Optional path to write offline HTML SOC case report."),
+    ] = None,
+    markdown_path: Annotated[
+        Path | None,
+        typer.Option("--markdown", help="Optional path to write Markdown SOC case report."),
+    ] = None,
+    audit_log: Annotated[
+        Path | None,
+        typer.Option("--audit-log", help="Optional path to append JSONL audit logs."),
+    ] = None,
+    mode: Annotated[
+        str,
+        typer.Option("--mode", help="LLM backend mode: heuristic or llm."),
+    ] = "heuristic",
+    scan_cves: Annotated[
+        bool,
+        typer.Option(
+            "--scan-cves/--no-scan-cves",
+            help="Run Trivy CVE scanning on inspection and post-patch snapshots.",
+        ),
+    ] = False,
+    run_id: Annotated[
+        str,
+        typer.Option("--run-id", help="Run identifier for audit logs and manifest."),
+    ] = "hunt-local",
+) -> None:
+    """Unified hunt pipeline: inspect -> triage -> bounded clone-verify -> reports."""
+    llm_client = build_llm_client(mode=mode)
+    dispatcher = StructuredJsonDispatcher(output_path=output_path)
+    audit = AuditLogger(audit_log) if audit_log is not None else None
+    trivy_scanner = TrivyScanner(enabled=scan_cves) if scan_cves else None
+    inspector = TargetInspector(trivy_scanner=trivy_scanner)
+    sandbox_runner = SandboxRunner(trivy_scanner=trivy_scanner)
+    orchestrator = Orchestrator(
+        llm_client=llm_client,
+        dispatcher=dispatcher,
+        audit_logger=audit,
+        inspector=inspector,
+        sandbox_runner=sandbox_runner,
+        scan_cves=scan_cves,
+    )
+
+    try:
+        with ZeroResidueDockerContext(run_id=run_id) as hygiene:
+            profile = inspector.inspect(target, hygiene, scan_cves=scan_cves)
+            all_events = collect_container_telemetry(hygiene.docker_client, tail=500)
+            target_events = [ev for ev in all_events if ev.target_id == target]
+
+            # If container logs are quiet, synthesize a generic config/CVE audit event
+            # grounded in the discovered TargetProfile so Monitor -> Analyst -> Patch runs.
+            has_actionable = any(
+                ev.sanitization_flags
+                or ev.source == "ssh-auth"
+                or ev.metadata.get("path_traversal_detected")
+                or str(ev.metadata.get("event_subtype", "")).startswith("ssh_")
+                for ev in target_events
+            )
+            if not has_actionable and (profile.discovered_configs or profile.cves):
+                cfg_paths = [c.path for c in profile.discovered_configs]
+                cve_ids = [c.cve_id for c in profile.cves]
+                target_events.append(
+                    TelemetryEvent(
+                        event_id=f"hunt-audit-{run_id[:12]}",
+                        source="config-audit",
+                        target_id=target,
+                        raw_message=(
+                            f"Read-only config audit on {target}: "
+                            f"{len(cfg_paths)} config(s) discovered ({', '.join(cfg_paths)}), "
+                            f"{len(cve_ids)} fixable CVE(s) discovered."
+                        ),
+                        metadata={
+                            "event_subtype": "config_audit",
+                            "config_paths": cfg_paths,
+                            "cve_ids": cve_ids,
+                        },
+                    )
+                )
+
+            alerts = orchestrator.run_remediation_loop_sync(
+                target_events,
+                enable_sandbox=True,
+                hygiene=hygiene,
+                run_id=run_id,
+            )
+    except DockerException as exc:
+        typer.echo(f"hunt docker error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if markdown_path is not None:
+        markdown_path.parent.mkdir(parents=True, exist_ok=True)
+        markdown_path.write_text(render_markdown_report(alerts), encoding="utf-8")
+
+    if html_path is not None:
+        audit_entries: list[dict[str, object]] = []
+        if audit_log is not None and audit_log.is_file():
+            for line in audit_log.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry: dict[str, object] = json.loads(line)
+                if entry.get("run_id") == run_id:
+                    audit_entries.append(entry)
+        html_path.parent.mkdir(parents=True, exist_ok=True)
+        html_path.write_text(
+            render_html_report(alerts, audit_entries=audit_entries or None),
+            encoding="utf-8",
+        )
+
+    typer.echo(
+        f"{'SEVERITY':<9} {'TARGET':<24} {'REMEDIATION':<22} "
+        f"{'SEC':<5} {'AVAIL':<6} {'ATTEMPTS':<9} TITLE"
+    )
+    for alert in alerts:
+        if alert.sandbox_proof is not None:
+            sec = "PASS" if alert.sandbox_proof.security_check_passed else "FAIL"
+            avail = "PASS" if alert.sandbox_proof.availability_check_passed else "FAIL"
+            attempts = f"{alert.sandbox_proof.attempts_used}/2"
+        else:
+            sec = "-"
+            avail = "-"
+            attempts = "-"
+        typer.echo(
+            f"{alert.finding.severity.value.upper():<9} "
+            f"{alert.finding.target_id:<24} "
+            f"{alert.remediation_status:<22} "
+            f"{sec:<5} "
+            f"{avail:<6} "
+            f"{attempts:<9} "
+            f"{alert.finding.title}"
+        )
 
 
 @app.command()

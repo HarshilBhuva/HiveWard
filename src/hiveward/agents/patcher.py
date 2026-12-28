@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 from hiveward.agents.base import BaseAgent, LLMClient, SubagentBudget
 from hiveward.contracts.alerts import Finding
 from hiveward.contracts.policy import ActionTier
-from hiveward.contracts.remediation import PatchProposal
+from hiveward.contracts.remediation import AttemptFeedback, PatchProposal
 from hiveward.soc.runbooks import compile_ansible_playbook
 
 if TYPE_CHECKING:
@@ -53,7 +53,13 @@ class PatchSubagent:
         self.budget = budget or SubagentBudget(allowed_tier=ActionTier.TIER1_SANDBOX)
         self._llm_client = llm_client
 
-    def _build_user_prompt(self, finding: Finding, profile: TargetProfile) -> str:
+    def _build_user_prompt(
+        self,
+        finding: Finding,
+        profile: TargetProfile,
+        *,
+        feedback: AttemptFeedback | None = None,
+    ) -> str:
         lines: list[str] = [
             f"finding_id: {finding.finding_id}",
             f"target_id: {finding.target_id}",
@@ -67,18 +73,47 @@ class PatchSubagent:
             f"package_manager: {profile.package_manager}",
             f"listening_tcp_ports: {profile.listening_tcp_ports}",
             f"processes: {profile.processes}",
-            "discovered_configs:",
         ]
+        if profile.cves:
+            lines.append("discovered_cves:")
+            for cve in profile.cves:
+                fixed = cve.fixed_version or "none"
+                lines.append(
+                    f"- {cve.cve_id} pkg={cve.package_name} "
+                    f"installed={cve.installed_version} fixed={fixed} severity={cve.severity}"
+                )
+        lines.append("discovered_configs:")
         for cfg in profile.discovered_configs:
             lines.append(f"--- CONFIG path={cfg.path} sha256={cfg.sha256} ---")
             lines.append(cfg.excerpt)
+        if feedback is not None:
+            lines.extend(
+                [
+                    "",
+                    "Previous Attempt Diagnostics:",
+                    f"attempt: {feedback.attempt}",
+                    f"stage: {feedback.stage}",
+                    f"reason: {feedback.reason}",
+                ]
+            )
+            if feedback.validator_stderr:
+                lines.append(f"validator_stderr: {feedback.validator_stderr}")
+            lines.append(
+                "Emit a corrected 5-primitive PatchProposal that resolves the diagnostic above "
+                "while strictly obeying all policy allowlists."
+            )
         return "\n".join(lines)
 
-    def run(self, finding: Finding, profile: TargetProfile) -> PatchProposal:
+    def run(
+        self,
+        finding: Finding,
+        profile: TargetProfile,
+        feedback: AttemptFeedback | None = None,
+    ) -> PatchProposal:
         """Generate a 5-Primitive PatchProposal with compiled Ansible playbook YAML."""
         proposal = self._llm_client.complete_json(
             system_prompt=PATCHER_SYSTEM_PROMPT,
-            user_prompt=self._build_user_prompt(finding, profile),
+            user_prompt=self._build_user_prompt(finding, profile, feedback=feedback),
             schema=PatchProposal,
         )
         normalized = proposal.model_copy(

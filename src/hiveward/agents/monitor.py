@@ -38,6 +38,7 @@ class MonitorSubagent(BaseAgent[list[TelemetryEvent], list[TelemetryCluster]]):
 
         ssh_by_target: dict[str, list[TelemetryEvent]] = defaultdict(list)
         web_traversal_by_target: dict[str, list[TelemetryEvent]] = defaultdict(list)
+        config_audit_by_target: dict[str, list[TelemetryEvent]] = defaultdict(list)
         injection_by_target: dict[str, list[TelemetryEvent]] = defaultdict(list)
 
         for event in unique_events:
@@ -55,6 +56,8 @@ class MonitorSubagent(BaseAgent[list[TelemetryEvent], list[TelemetryCluster]]):
                 or event.metadata.get("cve_hint") == "CVE-2021-41773"
             ):
                 web_traversal_by_target[event.target_id].append(event)
+            elif event.source == "config-audit" or subtype == "config_audit":
+                config_audit_by_target[event.target_id].append(event)
 
         clusters: list[TelemetryCluster] = []
 
@@ -80,6 +83,16 @@ class MonitorSubagent(BaseAgent[list[TelemetryEvent], list[TelemetryCluster]]):
                 TelemetryCluster(
                     cluster_id=f"cluster-web-{uuid.uuid4().hex[:10]}",
                     category="web_cve_2021_41773",
+                    target_id=target_id,
+                    events=events,
+                )
+            )
+
+        for target_id, events in sorted(config_audit_by_target.items()):
+            clusters.append(
+                TelemetryCluster(
+                    cluster_id=f"cluster-cfg-{uuid.uuid4().hex[:10]}",
+                    category="config_audit",
                     target_id=target_id,
                     events=events,
                 )

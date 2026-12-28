@@ -1,4 +1,4 @@
-.PHONY: setup lint typecheck security test test-docker-hygiene lab-run lab-analyze lab-verify lab-e2e check
+.PHONY: setup lint typecheck security test test-docker-hygiene lab-run lab-analyze lab-verify lab-e2e lab-blind check
 
 VENV_BIN := .venv/bin
 PYTHON := $(if $(wildcard $(VENV_BIN)/python),$(VENV_BIN)/python,python3)
@@ -69,6 +69,18 @@ lab-e2e:
 		$(VENV_BIN)/hiveward report --input "$${OUT_DIR}/alerts.json" --output "$${OUT_DIR}/hiveward-report.html" --format html --audit-log "$${OUT_DIR}/audit.jsonl" --run-id "lab-e2e"; \
 		cp "$${OUT_DIR}/hiveward-report.html" artifacts/latest/hiveward-report.html; \
 		echo "HTML dashboard saved to: artifacts/latest/hiveward-report.html" \
+	'
+
+lab-blind:
+	./scripts/ephemeral_run.sh bash -euo pipefail -c '\
+		OUT_DIR="$${HIVEWARD_LAB_OUT:-artifacts/lab-blind}"; \
+		mkdir -p "$${OUT_DIR}" artifacts/latest; \
+		rm -f "$${OUT_DIR}/audit.jsonl"; \
+		docker compose -f lab/docker-compose.yml --profile blind build --no-cache; \
+		docker compose -f lab/docker-compose.yml --profile blind up -d hiveward-target-blind; \
+		$(VENV_BIN)/hiveward hunt --target hiveward-target-blind --output "$${OUT_DIR}/alerts.json" --markdown "$${OUT_DIR}/report.md" --html "$${OUT_DIR}/hiveward-blind-report.html" --audit-log "$${OUT_DIR}/audit.jsonl" --mode "$${HIVEWARD_LLM_MODE:-heuristic}" --run-id "lab-blind"; \
+		cp "$${OUT_DIR}/hiveward-blind-report.html" artifacts/latest/hiveward-blind-report.html; \
+		echo "Blind target HTML dashboard saved to: artifacts/latest/hiveward-blind-report.html" \
 	'
 
 check: lint typecheck security test

@@ -105,6 +105,20 @@ class PatchProposal(BaseModel):
         return self.target_id
 
 
+FeedbackStage = Literal["gatekeeper", "sandbox_apply", "security_gate", "availability_gate"]
+
+
+class AttemptFeedback(BaseModel):
+    """Sanitized deterministic failure feedback passed to Attempt 2 of self-correction."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    attempt: int = Field(..., ge=1, le=2)
+    stage: FeedbackStage
+    reason: str = Field(..., min_length=1, max_length=2_048)
+    validator_stderr: str = Field(default="", max_length=2_048)
+
+
 class SandboxProof(BaseModel):
     """Deterministic evidence record proving a patch was verified in an isolated clone."""
 
@@ -126,6 +140,12 @@ class SandboxProof(BaseModel):
     verified: bool = False
     sandbox_cleaned: bool = False
     config_diff: str = Field(default="", max_length=32_768)
+    attempts_used: int = Field(default=1, ge=1)
+    attempt_notes: list[str] = Field(default_factory=list)
+    before_cve_ids: list[str] = Field(default_factory=list)
+    after_cve_ids: list[str] = Field(default_factory=list)
+    fixed_cve_ids: list[str] = Field(default_factory=list)
+    introduced_cve_ids: list[str] = Field(default_factory=list)
     verified_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

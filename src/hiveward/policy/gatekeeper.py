@@ -181,7 +181,11 @@ class Gatekeeper:
             errors.append(f"search_block exceeds max {MAX_BLOCK_LINES} lines.")
         if len(action.replace_block.splitlines()) > MAX_BLOCK_LINES:
             errors.append(f"replace_block exceeds max {MAX_BLOCK_LINES} lines.")
-        match = _DANGEROUS_DIRECTIVES_RE.search(action.replace_block)
+        check_block = action.replace_block
+        if action.validator == "nginx":
+            # Nginx requires a trailing semicolon on directives; mid-line ';' stays blocked.
+            check_block = "\n".join(line.rstrip(";") for line in check_block.splitlines())
+        match = _DANGEROUS_DIRECTIVES_RE.search(check_block)
         if match:
             errors.append(f"Blocked dangerous directive/operator '{match.group(0)}' in replace.")
         return errors

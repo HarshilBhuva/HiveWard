@@ -26,6 +26,7 @@ from hiveward.contracts.remediation import (
 )
 from hiveward.policy.gatekeeper import Gatekeeper
 from hiveward.runtime.inspector import parse_proc_net_tcp_listening_ports
+from hiveward.runtime.trivy import TrivyScanError, TrivyScanner, diff_cve_scans
 
 if TYPE_CHECKING:
     from hiveward.contracts.target import TargetProfile
@@ -216,9 +217,11 @@ class SandboxRunner:
         *,
         gatekeeper: Gatekeeper | None = None,
         config: SandboxConfig | None = None,
+        trivy_scanner: TrivyScanner | None = None,
     ) -> None:
         self._gatekeeper = gatekeeper or Gatekeeper()
         self._config = config or SandboxConfig()
+        self._trivy_scanner = trivy_scanner
 
     def verify_proposal(
         self,
@@ -237,9 +240,12 @@ class SandboxRunner:
         short_id = uuid.uuid4().hex[:8]
         snap_repo = "hiveward-sandbox-snap"
         snap_tag = f"{hygiene.run_id[:12]}-{short_id}"
+        post_repo = "hiveward-sandbox-post"
+        post_tag = f"{hygiene.run_id[:12]}-{short_id}"
         clone_name = f"hiveward-sandbox-{short_id}"
 
         snapshot_image_id = ""
+        post_image_id = ""
         clone_container: Any = None
         diffs: list[str] = []
         sec_passed = False
@@ -250,6 +256,11 @@ class SandboxRunner:
         cleanup_errors: list[str] = []
         validated_syntax: list[str] = []
         replaced_checks_ok = True
+        checks_run: list[str] = ["generic_security_gate", "auto_availability_gate"]
+        before_cve_ids = sorted({cve.cve_id for cve in profile.cves})
+        after_cve_ids: list[str] = []
+        fixed_cve_ids: list[str] = []
+        introduced_cve_ids: list[str] = []
 
         try:
             # 1. Read-only snapshot commit of live target (NEVER mutates live container).
@@ -320,9 +331,10 @@ class SandboxRunner:
                 elif isinstance(action, ServiceReloadAction):
                     _exec_service_reload(clone_container, action)
 
-            # 4. Generic Security Gate (Pass 1 baseline: syntax + non-empty diff + verified write).
+            # 4. Generic Security Gate (syntax + non-empty diff + verified write).
             config_diff_combined = "".join(diffs)
             has_config_actions = any(isinstance(a, ConfigReplaceAction) for a in proposal.actions)
+            has_pkg_upgrade = any(isinstance(a, PackageUpgradeAction) for a in proposal.actions)
             if has_config_actions:
                 sec_passed = bool(config_diff_combined) and replaced_checks_ok
                 val_note = f", syntax={validated_syntax}" if validated_syntax else ""
@@ -334,6 +346,36 @@ class SandboxRunner:
             else:
                 sec_passed = True
                 sec_detail = "All non-config primitives executed cleanly in clone."
+
+            # 4b. Universal CVE Security Gate (when Trivy scanner is provided and active).
+            if self._trivy_scanner is not None and (profile.trivy_scanned or has_pkg_upgrade):
+                checks_run.append("trivy_cve_gate")
+                post_img = clone_container.commit(repository=post_repo, tag=post_tag)
+                post_image_id = str(post_img.id or f"{post_repo}:{post_tag}")
+                hygiene.register_image_id(post_image_id)
+                try:
+                    after_cves = self._trivy_scanner.scan_image(post_image_id, hygiene)
+                except TrivyScanError as exc:
+                    sec_passed = False
+                    sec_detail = f"Trivy post-patch scan failed: {exc}"[:2_048]
+                else:
+                    after_cve_ids = sorted({cve.cve_id for cve in after_cves})
+                    fixed_cve_ids, introduced_cve_ids = diff_cve_scans(profile.cves, after_cves)
+                    if introduced_cve_ids:
+                        sec_passed = False
+                        sec_detail = (f"CVE regression detected: introduced {introduced_cve_ids}.")[
+                            :2_048
+                        ]
+                    elif has_pkg_upgrade and not fixed_cve_ids:
+                        sec_passed = False
+                        sec_detail = "Package upgrade completed but zero CVEs were resolved."
+                    elif fixed_cve_ids:
+                        sec_detail = (
+                            f"{sec_detail} Trivy gate passed: fixed {len(fixed_cve_ids)} CVE(s), "
+                            "0 regressions."
+                        )[:2_048]
+                    else:
+                        sec_detail = f"{sec_detail} Trivy gate passed: 0 regressions."[:2_048]
 
             # 5. Auto-Derived Availability Gate (running + HEALTHCHECK + listening TCP ports).
             avail_passed, avail_detail = _check_auto_availability(clone_container, profile)
@@ -351,6 +393,13 @@ class SandboxRunner:
                     clone_container.remove(force=True, v=True)
                 except (NotFound, APIError, DockerException) as exc:
                     cleanup_errors.append(f"clone:{exc}")
+            if post_image_id:
+                try:
+                    client.images.remove(image=post_image_id, force=True, noprune=False)
+                except NotFound:
+                    pass
+                except (APIError, DockerException) as exc:
+                    cleanup_errors.append(f"post_image:{exc}")
             if snapshot_image_id:
                 try:
                     client.images.remove(image=snapshot_image_id, force=True, noprune=False)
@@ -369,7 +418,7 @@ class SandboxRunner:
             run_id=hygiene.run_id,
             passed=verified,
             verified=verified,
-            checks_run=["generic_security_gate", "auto_availability_gate"],
+            checks_run=checks_run,
             diff_sha256=diff_sha,
             stdout_excerpt=f"security={sec_detail} | availability={avail_detail}"[:4_096],
             snapshot_image_id=snapshot_image_id,
@@ -380,4 +429,8 @@ class SandboxRunner:
             availability_check_detail=avail_detail,
             sandbox_cleaned=sandbox_cleaned,
             config_diff=config_diff,
+            before_cve_ids=before_cve_ids,
+            after_cve_ids=after_cve_ids,
+            fixed_cve_ids=fixed_cve_ids,
+            introduced_cve_ids=introduced_cve_ids,
         )

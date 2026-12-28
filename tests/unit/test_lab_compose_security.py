@@ -48,7 +48,10 @@ def test_services_never_publish_ports_and_are_managed_and_bounded() -> None:
 
     for name, cfg in services.items():
         assert "ports" not in cfg, f"Service '{name}' must NOT publish host ports"
-        assert "lite" in cfg.get("profiles", []), f"Service '{name}' must belong to 'lite' profile"
+        profiles = set(cfg.get("profiles", []))
+        assert profiles & {"lite", "blind"}, (
+            f"Service '{name}' must belong to 'lite' or 'blind' profile"
+        )
         assert cfg.get("mem_limit"), f"Service '{name}' must set mem_limit"
         labels = _labels_to_dict(cfg.get("labels"))
         assert labels.get("hiveward.managed") == "true", (

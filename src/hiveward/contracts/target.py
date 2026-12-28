@@ -18,6 +18,19 @@ class DiscoveredConfig(BaseModel):
     excerpt: str = Field(..., max_length=8_192)
 
 
+class DiscoveredCVE(BaseModel):
+    """Normalized high/critical vulnerability discovered by Trivy image scanning."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    cve_id: str = Field(..., min_length=1, max_length=64)
+    package_name: str = Field(..., min_length=1, max_length=128)
+    installed_version: str = Field(..., min_length=1, max_length=128)
+    fixed_version: str | None = Field(default=None, max_length=128)
+    severity: str = Field(..., min_length=1, max_length=32)
+    title: str = Field(default="", max_length=512)
+
+
 class TargetProfile(BaseModel):
     """Read-only environment profile collected from a disposable target clone."""
 
@@ -31,4 +44,6 @@ class TargetProfile(BaseModel):
     processes: list[str] = Field(default_factory=list)
     healthcheck_cmd: list[str] | None = None
     discovered_configs: list[DiscoveredConfig] = Field(default_factory=list)
+    cves: list[DiscoveredCVE] = Field(default_factory=list)
+    trivy_scanned: bool = False
     inspected_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

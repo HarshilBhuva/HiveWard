@@ -41,6 +41,25 @@ services:
       retries: 5
       start_period: 5s
 
+  hiveward-target-blind:
+    profiles: ["blind"]
+    container_name: hiveward-target-blind
+    build:
+      context: ./targets/blind-nginx
+      dockerfile: Dockerfile
+    mem_limit: 256m
+    networks:
+      - hiveward_lab_internal
+    labels:
+      - "hiveward.managed=true"
+      - "hiveward.component=target-blind"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
   hiveward-redteam-runner:
     profiles: ["lite"]
     container_name: hiveward-redteam-runner

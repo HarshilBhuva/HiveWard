@@ -19,9 +19,9 @@ CSP_POLICY = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; scri
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 _TIER_LABELS: dict[str, str] = {
-    "TIER0_READ": "Tier 0 · Read-Only",
-    "TIER1_SANDBOX": "Tier 1 · Sandbox Verified",
-    "TIER2_HUMAN_APPROVAL": "Tier 2 · Manual Review",
+    "TIER0_READ": "Tier 0 · Read-only",
+    "TIER1_SANDBOX": "Tier 1 · Sandbox verified",
+    "TIER2_HUMAN_APPROVAL": "Tier 2 · Manual review",
 }
 
 _STATUS_LABELS: dict[str, str] = {
@@ -48,6 +48,7 @@ _EVENT_LABELS: dict[str, str] = {
     "target_inspected": "Target Profile Inspected",
     "remediation_blocked": "Automated Remediation Blocked",
     "patch_proposed": "Remediation Proposed",
+    "remediation_retry_scheduled": "Self-Correction Retry Scheduled",
     "sandbox_verified": "Sandbox Verification Passed",
     "sandbox_failed": "Sandbox Verification Failed",
     "soc_alert_dispatched": "SOC Alert Dispatched",
@@ -58,352 +59,526 @@ _EVENT_LABELS: dict[str, str] = {
 
 _CSS = """
 :root {
-  --bg: #0a0f14;
-  --surface: #111821;
-  --surface-alt: #161f2b;
-  --surface-deep: #0d131b;
-  --border: #233040;
-  --border-strong: #314357;
-  --text: #e6edf3;
-  --text-soft: #c9d4e0;
-  --muted: #93a4b8;
-  --emerald: #10b981;
-  --emerald-bg: rgba(16, 185, 129, 0.14);
-  --blue: #3b82f6;
-  --blue-bg: rgba(59, 130, 246, 0.14);
-  --amber: #f59e0b;
-  --amber-bg: rgba(245, 158, 11, 0.12);
-  --crimson: #ef4444;
-  --crimson-bg: rgba(239, 68, 68, 0.14);
-  --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --bg: #141415;
+  --surface: #19191b;
+  --surface-raised: #232325;
+  --surface-inset: #0f0f10;
+  --hairline: rgba(237, 237, 237, 0.08);
+  --hairline-strong: rgba(237, 237, 237, 0.14);
+  --text: #ededed;
+  --text-secondary: #a1a1a6;
+  --text-muted: #85858b;
+  --accent: #5b8def;
+  --accent-bg: rgba(91, 141, 239, 0.12);
+  --positive: #4cc38a;
+  --positive-bg: rgba(76, 195, 138, 0.10);
+  --caution: #d99a3a;
+  --caution-bg: rgba(217, 154, 58, 0.10);
+  --negative: #e5484d;
+  --negative-bg: rgba(229, 72, 77, 0.10);
+  --font-sans: "Geist", "Inter", ui-sans-serif, -apple-system, BlinkMacSystemFont,
+    "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular,
+    Menlo, Monaco, Consolas, monospace;
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 * { box-sizing: border-box; }
-::selection { background: rgba(59, 130, 246, 0.35); color: #fff; }
+::selection { background: rgba(91, 141, 239, 0.28); color: var(--text); }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-sans);
-  line-height: 1.55;
-  padding: 28px 24px 40px;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.5;
+  padding: 32px 24px 48px;
+  -webkit-font-smoothing: antialiased;
 }
-.container { max-width: 1180px; margin: 0 auto; }
+.container { max-width: 1200px; margin: 0 auto; }
+
+/* Header */
 header.top {
-  text-align: center;
-  padding: 28px 24px 26px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  margin-bottom: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: 16px;
+  padding-bottom: 24px;
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 24px;
 }
-.eyebrow {
-  font-size: 0.72rem;
-  font-weight: 700;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: #60a5fa;
+.brand-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
 }
-h1 { margin: 0; font-size: 1.75rem; font-weight: 700; letter-spacing: -0.025em; }
-h2 { margin: 32px 0 12px; font-size: 1.08rem; font-weight: 650; }
+.brand-mark {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+.eyebrow {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--text-muted);
+}
+h1 {
+  margin: 0;
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+h2 {
+  margin: 32px 0 12px;
+  font-size: 16px;
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--text);
+}
 .meta {
-  color: var(--muted);
-  font-size: 0.88rem;
-  margin-top: 8px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
   font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+/* Summary overview panel */
+.overview-panel {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+  overflow: hidden;
+  margin-bottom: 24px;
 }
 .kpi-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 12px;
-  margin-bottom: 14px;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
 }
 .kpi {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 16px 18px;
+  padding: 20px 24px;
+  border-right: 1px solid var(--hairline);
 }
+.kpi:last-child { border-right: none; }
 .kpi-label {
-  color: var(--muted);
-  font-size: 0.74rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.35;
 }
 .kpi-value {
-  font-size: 1.75rem;
-  font-weight: 700;
+  font-size: 32px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  margin-top: 6px;
-  line-height: 1.15;
+  line-height: 1;
+  margin-top: 8px;
+  color: var(--text);
+  letter-spacing: -0.02em;
 }
-.kpi-emerald .kpi-value { color: #34d399; }
-.kpi-blue .kpi-value { color: #60a5fa; }
-.kpi-amber .kpi-value { color: #fbbf24; }
-.kpi-crimson .kpi-value { color: #f87171; }
-.chart-box {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 14px 18px;
-  margin-bottom: 22px;
+.kpi-positive .kpi-value { color: var(--positive); }
+.chart-band {
+  padding: 16px 24px;
+  border-top: 1px solid var(--hairline);
+  background: var(--surface-inset);
 }
 .severity-bar {
   display: flex;
   width: 100%;
-  height: 12px;
-  border-radius: 999px;
+  height: 8px;
+  border-radius: 4px;
   overflow: hidden;
-  background: #1a2430;
+  background: var(--surface-raised);
+  gap: 2px;
 }
-.sev-seg { height: 100%; display: block; }
-.seg-critical { background: var(--crimson); }
-.seg-high { background: var(--amber); }
-.seg-medium { background: var(--blue); }
-.seg-low { background: var(--emerald); }
+.sev-seg { height: 100%; display: block; border-radius: 2px; }
+.seg-critical { background: var(--negative); }
+.seg-high { background: var(--caution); }
+.seg-medium { background: var(--accent); }
+.seg-low { background: var(--positive); }
 .chart-legend {
   display: flex;
   flex-wrap: wrap;
-  gap: 18px;
-  font-size: 0.8rem;
-  color: var(--muted);
-  margin-top: 10px;
+  gap: 20px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 12px;
   font-variant-numeric: tabular-nums;
 }
-.dot { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; }
+.legend-item { display: inline-flex; align-items: center; gap: 8px; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0; }
+.dot-critical { background: var(--negative); }
+.dot-high { background: var(--caution); }
+.dot-medium { background: var(--accent); }
+.dot-low { background: var(--positive); }
+
+/* Segmented filter bar */
 .filter-radio { position: absolute; opacity: 0; pointer-events: none; }
-.filter-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+.filter-bar {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px;
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline);
+  border-radius: 10px;
+  margin-bottom: 20px;
+}
 .filter-bar label {
   cursor: pointer;
-  padding: 7px 14px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 0.84rem;
-  font-weight: 500;
+  height: 32px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
   user-select: none;
+  transition: color 140ms var(--ease), background-color 140ms var(--ease),
+    border-color 140ms var(--ease);
 }
-.filter-bar label:hover { border-color: var(--border-strong); color: var(--text); }
+.filter-bar label:hover { color: var(--text); }
+.filter-radio:focus-visible ~ .filter-bar {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 #filter-all:checked ~ .filter-bar label[for="filter-all"],
 #filter-verified:checked ~ .filter-bar label[for="filter-verified"],
 #filter-quarantined:checked ~ .filter-bar label[for="filter-quarantined"],
 #filter-high:checked ~ .filter-bar label[for="filter-high"] {
-  background: var(--blue-bg);
-  border-color: var(--blue);
-  color: #bfdbfe;
+  background: var(--surface-raised);
+  border-color: var(--hairline-strong);
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
 #filter-verified:checked ~ .cards-list .card:not([data-verified="true"]) { display: none; }
 #filter-quarantined:checked ~ .cards-list .card:not([data-quarantined="true"]) { display: none; }
 #filter-high:checked ~ .cards-list .card:not([data-high="true"]) { display: none; }
+
+/* Alert cards */
+.cards-list { display: grid; gap: 16px; }
 .card {
   background: var(--surface);
-  border: 1px solid var(--border);
+  border: 1px solid var(--hairline);
   border-radius: 12px;
-  padding: 20px 22px;
-  margin-bottom: 16px;
+  padding: 24px;
 }
 .card-top {
   display: flex;
   flex-wrap: wrap;
   justify-content: space-between;
-  align-items: baseline;
+  align-items: flex-start;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
-.card-title { margin: 0; font-size: 1.1rem; font-weight: 650; }
-.case-id { font-size: 0.78rem; color: var(--muted); white-space: nowrap; }
-.case-id code { font-family: var(--font-mono); color: var(--text-soft); }
-.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 12px; }
-.pill {
-  display: inline-block;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 0.74rem;
-  font-weight: 600;
-  border: 1px solid var(--border-strong);
-  background: var(--surface-alt);
-  color: var(--text-soft);
+.card-title-group { display: grid; gap: 4px; }
+.card-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 500;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--text);
 }
-.pill-mono { font-family: var(--font-mono); }
-.sev-critical {
-  background: var(--crimson-bg);
-  border-color: rgba(239, 68, 68, 0.5);
-  color: #fca5a5;
+.case-id {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
-.sev-high { background: var(--amber-bg); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }
-.sev-medium { background: var(--blue-bg); border-color: rgba(59, 130, 246, 0.5); color: #bfdbfe; }
-.sev-low, .sev-info { background: var(--surface-alt); color: var(--muted); }
-.tier-pill { background: var(--blue-bg); border-color: rgba(59, 130, 246, 0.4); color: #93c5fd; }
+.status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid var(--hairline);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+}
 .status-verified {
-  background: var(--emerald-bg);
-  border-color: rgba(16, 185, 129, 0.48);
-  color: #6ee7b7;
+  background: var(--positive-bg);
+  border-color: rgba(76, 195, 138, 0.24);
+  color: var(--positive);
 }
 .status-blocked {
-  background: var(--amber-bg);
-  border-color: rgba(245, 158, 11, 0.48);
-  color: #fcd34d;
+  background: var(--caution-bg);
+  border-color: rgba(217, 154, 58, 0.24);
+  color: var(--caution);
 }
-.card-summary { color: var(--text-soft); font-size: 0.93rem; margin: 6px 0 10px; max-width: 82ch; }
-.evidence-note { color: var(--muted); font-size: 0.86rem; margin: 0 0 12px; max-width: 82ch; }
+.status-failed {
+  background: var(--negative-bg);
+  border-color: rgba(229, 72, 77, 0.24);
+  color: var(--negative);
+}
+
+/* Quiet inline metadata row */
+.meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 12px 0;
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+  margin-bottom: 16px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.meta-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.meta-mono { font-family: var(--font-mono); color: var(--text-secondary); }
+.sev-label { font-weight: 500; color: var(--text); }
+.sev-critical-dot { background: var(--negative); }
+.sev-high-dot { background: var(--caution); }
+.sev-medium-dot { background: var(--accent); }
+.sev-low-dot, .sev-info-dot { background: var(--text-muted); }
+
+.card-summary {
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.55;
+  margin: 0 0 12px;
+  max-width: 78ch;
+}
+.evidence-note {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+  margin: 0 0 16px;
+  max-width: 78ch;
+}
+.evidence-note strong { color: var(--text-secondary); font-weight: 500; }
+
+/* Quarantine banner */
 .quarantine-banner {
-  border: 1px solid rgba(245, 158, 11, 0.5);
-  background: var(--amber-bg);
-  color: #fde68a;
+  border: 1px solid rgba(217, 154, 58, 0.28);
+  background: var(--caution-bg);
+  color: var(--text);
   border-radius: 8px;
-  padding: 12px 15px;
-  margin: 12px 0 10px;
-  font-size: 0.88rem;
+  padding: 12px 16px;
+  margin: 16px 0 12px;
+  font-size: 13px;
+  line-height: 1.5;
 }
-.quarantine-banner strong { display: block; margin-bottom: 3px; }
+.quarantine-banner strong {
+  display: block;
+  color: var(--caution);
+  font-weight: 500;
+  margin-bottom: 4px;
+}
 .investigation-guidance {
-  margin-top: 8px;
-  padding: 10px 14px;
-  border: 1px solid var(--border);
+  padding: 12px 16px;
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  background: var(--surface-alt);
-  color: var(--text-soft);
-  font-size: 0.84rem;
+  background: var(--surface-inset);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+  margin-bottom: 16px;
 }
+.investigation-guidance strong { color: var(--text); font-weight: 500; }
+
+/* Verification gate strip */
 .gate-strip {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
-  gap: 10px;
-  margin: 12px 0;
-  padding: 13px 14px;
-  background: var(--surface-alt);
-  border: 1px solid var(--border);
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 16px;
+  margin: 16px 0;
+  padding: 16px;
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  font-size: 0.82rem;
+  font-size: 13px;
 }
 .gate-item strong {
   display: block;
-  color: var(--muted);
-  font-size: 0.71rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin-bottom: 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 400;
+  margin-bottom: 4px;
 }
-.pass-text { color: #34d399; font-weight: 700; }
-.fail-text { color: #f87171; font-weight: 700; }
-.mono { font-family: var(--font-mono); font-size: 0.8rem; word-break: break-all; }
-.hash-full { color: var(--muted); font-size: 0.7rem; margin-top: 2px; }
+.gate-detail { color: var(--text-secondary); font-size: 12px; display: block; margin-top: 4px; }
+.pass-text { color: var(--positive); font-weight: 500; }
+.fail-text { color: var(--negative); font-weight: 500; }
+.mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  word-break: break-all;
+  font-variant-numeric: tabular-nums;
+}
+.hash-full { color: var(--text-muted); font-size: 11px; margin-top: 4px; }
+
+/* Disclosures */
 details {
-  margin-top: 10px;
-  border: 1px solid var(--border);
+  margin-top: 12px;
+  border: 1px solid var(--hairline);
   border-radius: 8px;
-  background: var(--surface-deep);
+  background: var(--surface-inset);
+  overflow: hidden;
 }
 summary {
   cursor: pointer;
-  padding: 9px 13px;
-  font-size: 0.84rem;
-  font-weight: 600;
-  color: var(--text-soft);
+  padding: 12px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
   user-select: none;
+  list-style: none;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  transition: color 140ms var(--ease), background-color 140ms var(--ease);
 }
-summary:hover { color: #fff; }
+summary::-webkit-details-marker { display: none; }
+summary::after {
+  content: "+";
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--text-muted);
+}
+details[open] > summary::after { content: "-"; }
+summary:hover { color: var(--text); background: rgba(255, 255, 255, 0.02); }
+summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 pre {
   margin: 0;
-  padding: 12px 14px;
-  border-top: 1px solid var(--border);
+  padding: 12px 16px;
+  border-top: 1px solid var(--hairline);
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 0.79rem;
-  line-height: 1.5;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
-.diff-line { display: block; padding: 0 6px; }
-.diff-add { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; }
-.diff-del { background: rgba(239, 68, 68, 0.16); color: #fca5a5; }
-.diff-hunk { background: rgba(59, 130, 246, 0.14); color: #93c5fd; }
-.diff-meta { color: var(--muted); }
+.diff-line { display: block; padding: 0 8px; margin: 0 -8px; border-radius: 2px; }
+.diff-add { background: rgba(76, 195, 138, 0.14); color: #8fe0b8; }
+.diff-del { background: rgba(229, 72, 77, 0.14); color: #f59a9d; }
+.diff-hunk { background: rgba(91, 141, 239, 0.10); color: #9ab9f7; }
+.diff-meta { color: var(--text-muted); }
+
 .evidence-list {
   margin: 0;
-  padding: 10px 14px 12px 30px;
-  border-top: 1px solid var(--border);
+  padding: 12px 16px 12px 32px;
+  border-top: 1px solid var(--hairline);
   font-family: var(--font-mono);
-  font-size: 0.79rem;
-  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-secondary);
 }
 .evidence-list li { margin-bottom: 4px; }
-.runbook-note { color: var(--muted); font-size: 0.82rem; margin: 0; padding: 10px 13px 0; }
-.runbook-steps { padding: 10px 13px 13px; display: grid; gap: 10px; }
+
+/* Runbook steps */
+.runbook-note {
+  color: var(--text-muted);
+  font-size: 13px;
+  margin: 0;
+  padding: 12px 16px 0;
+  border-top: 1px solid var(--hairline);
+}
+.runbook-steps { padding: 12px 16px 16px; display: grid; gap: 12px; }
 .runbook-step {
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  border: 1px solid var(--hairline);
+  border-radius: 8px;
   background: var(--surface);
   overflow: hidden;
 }
 .runbook-step-label {
-  padding: 6px 11px;
-  font-size: 0.74rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: #93c5fd;
-  background: rgba(59, 130, 246, 0.08);
-  border-bottom: 1px solid var(--border);
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--surface-raised);
+  border-bottom: 1px solid var(--hairline);
 }
-.runbook-step pre { border-top: none; padding: 9px 11px; font-size: 0.77rem; }
-.table-wrap {
-  overflow-x: auto;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface);
-}
-table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+.runbook-step pre { border-top: none; padding: 12px; font-size: 12px; color: var(--text); }
+
+/* Audit table */
+.table-wrap { overflow-x: auto; border-top: 1px solid var(--hairline); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td {
   text-align: left;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border);
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--hairline);
   vertical-align: top;
 }
 th {
-  background: var(--surface-alt);
-  color: var(--muted);
-  font-size: 0.72rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
 }
+tbody tr { transition: background-color 140ms var(--ease); }
+tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
 tr:last-child td { border-bottom: none; }
-td details { margin-top: 0; background: var(--surface-deep); }
-td details summary { padding: 5px 10px; font-size: 0.76rem; }
-td details pre { font-size: 0.73rem; max-width: 460px; white-space: pre-wrap; }
-footer { margin-top: 32px; color: var(--muted); font-size: 0.78rem; text-align: center; }
+td details { margin-top: 0; background: var(--surface); }
+td details summary { padding: 4px 12px; font-size: 12px; }
+td details pre { font-size: 12px; max-width: 480px; white-space: pre-wrap; }
+
+footer {
+  margin-top: 40px;
+  padding-top: 20px;
+  border-top: 1px solid var(--hairline);
+  color: var(--text-muted);
+  font-size: 12px;
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  body { padding: 20px 16px 32px; }
+  h1 { font-size: 24px; }
+  .meta { text-align: left; }
+  .kpi { border-right: none; border-bottom: 1px solid var(--hairline); padding: 16px 20px; }
+  .kpi:last-child { border-bottom: none; }
+  .card { padding: 20px; }
+}
+
 @media print {
   :root {
     --bg: #ffffff;
     --surface: #ffffff;
-    --surface-alt: #f4f6f9;
-    --surface-deep: #f8fafc;
-    --border: #d0d7de;
-    --border-strong: #b6c0cc;
-    --text: #0f172a;
-    --text-soft: #1e293b;
-    --muted: #475569;
+    --surface-raised: #f4f4f5;
+    --surface-inset: #fafafa;
+    --hairline: rgba(23, 23, 23, 0.12);
+    --hairline-strong: rgba(23, 23, 23, 0.22);
+    --text: #171717;
+    --text-secondary: #525252;
+    --text-muted: #737373;
+    --accent: #2563eb;
+    --positive: #15803d;
+    --positive-bg: #f0fdf4;
+    --caution: #a16207;
+    --caution-bg: #fefce8;
+    --negative: #b91c1c;
+    --negative-bg: #fef2f2;
   }
-  body { background: #fff; color: #0f172a; padding: 0; font-size: 11pt; }
+  body { background: #fff; color: #171717; padding: 0; font-size: 11pt; }
   .filter-bar, .filter-radio { display: none !important; }
-  .card { break-inside: avoid; page-break-inside: avoid; border: 1px solid #cbd5e1; }
-  .kpi, .chart-box, header.top, .table-wrap { break-inside: avoid; }
-  .sev-critical { background: #fee2e2; color: #991b1b; }
-  .sev-high { background: #fef3c7; color: #92400e; }
-  .sev-medium { background: #dbeafe; color: #1e40af; }
-  .status-verified { background: #d1fae5; color: #065f46; }
-  .status-blocked, .quarantine-banner { background: #fef3c7; color: #92400e; }
-  .tier-pill { background: #dbeafe; color: #1e40af; }
-  .diff-add { background: #d1fae5; color: #065f46; }
+  .card, .overview-panel { break-inside: avoid; page-break-inside: avoid; }
+  .diff-add { background: #dcfce7; color: #166534; }
   .diff-del { background: #fee2e2; color: #991b1b; }
   .diff-hunk { background: #dbeafe; color: #1e40af; }
-  .pass-text { color: #047857; }
-  .fail-text { color: #b91c1c; }
-  .eyebrow { color: #1d4ed8; }
 }
 """
 
@@ -475,15 +650,18 @@ def _render_severity_bar(cards: list[SocAlertCard]) -> str:
 
     legend = (
         '<div class="chart-legend">'
-        '<span><i class="dot" style="background:#ef4444;"></i>'
-        f"Critical: {counts['critical']}</span>"
-        f'<span><i class="dot" style="background:#f59e0b;"></i>High: {counts["high"]}</span>'
-        f'<span><i class="dot" style="background:#3b82f6;"></i>Medium: {counts["medium"]}</span>'
-        f'<span><i class="dot" style="background:#10b981;"></i>Low / Info: {counts["low"]}</span>'
+        '<span class="legend-item"><i class="dot dot-critical"></i>'
+        f"Critical {counts['critical']}</span>"
+        '<span class="legend-item"><i class="dot dot-high"></i>'
+        f"High {counts['high']}</span>"
+        '<span class="legend-item"><i class="dot dot-medium"></i>'
+        f"Medium {counts['medium']}</span>"
+        '<span class="legend-item"><i class="dot dot-low"></i>'
+        f"Low / Info {counts['low']}</span>"
         "</div>"
     )
     return (
-        '<div class="chart-box">'
+        '<div class="chart-band">'
         '<div class="severity-bar" role="img" aria-label="Alert severity breakdown">'
         f"{''.join(segments)}</div>"
         f"{legend}</div>"
@@ -494,24 +672,38 @@ def _render_card(card: SocAlertCard) -> str:
     sev = card.finding.severity.value.lower()
     is_verified = card.remediation_status == "sandbox_verified"
     is_high = sev in {"critical", "high"}
-    chips = [
-        f'<span class="pill sev-{_safe_text(sev)}">{_safe_text(sev.upper())}</span>',
-        f'<span class="pill tier-pill">{_safe_text(_humanize_tier(card.recommended_tier.value))}'
-        "</span>",
-        f'<span class="pill pill-mono">{_safe_text(card.finding.target_id)}</span>',
-    ]
+
     if is_verified:
-        chips.append('<span class="pill status-verified">Sandbox Verified</span>')
-    elif card.quarantine_enforced:
-        chips.append('<span class="pill status-blocked">Quarantined</span>')
-    else:
-        chips.append(
-            f'<span class="pill">{_safe_text(_humanize_status(card.remediation_status))}</span>'
+        status_html = (
+            '<span class="status-badge status-verified">'
+            '<i class="dot" style="background:var(--positive);"></i>Sandbox Verified</span>'
         )
+    elif card.quarantine_enforced:
+        status_html = (
+            '<span class="status-badge status-blocked">'
+            '<i class="dot" style="background:var(--caution);"></i>Quarantined</span>'
+        )
+    elif card.remediation_status == "sandbox_failed":
+        status_html = (
+            '<span class="status-badge status-failed">'
+            '<i class="dot" style="background:var(--negative);"></i>Verification Failed</span>'
+        )
+    else:
+        status_html = (
+            f'<span class="status-badge">'
+            f"{_safe_text(_humanize_status(card.remediation_status))}</span>"
+        )
+
+    meta_items = [
+        f'<span class="meta-item sev-label">'
+        f'<i class="dot sev-{_safe_text(sev)}-dot"></i>{_safe_text(sev.capitalize())}</span>',
+        f'<span class="meta-item">{_safe_text(_humanize_tier(card.recommended_tier.value))}</span>',
+        f'<span class="meta-item meta-mono">{_safe_text(card.finding.target_id)}</span>',
+    ]
     for mid in card.mitre_attack_ids:
-        chips.append(f'<span class="pill pill-mono">{_safe_text(mid)}</span>')
+        meta_items.append(f'<span class="meta-item meta-mono">{_safe_text(mid)}</span>')
     for cve in card.cve_ids:
-        chips.append(f'<span class="pill pill-mono">{_safe_text(cve)}</span>')
+        meta_items.append(f'<span class="meta-item meta-mono">{_safe_text(cve)}</span>')
 
     display_summary = _clean_summary(card.summary, quarantined=card.quarantine_enforced)
 
@@ -520,17 +712,20 @@ def _render_card(card: SocAlertCard) -> str:
         f'data-quarantined="{str(card.quarantine_enforced).lower()}" '
         f'data-high="{str(is_high).lower()}">',
         '<div class="card-top">',
+        '<div class="card-title-group">',
         f'<h3 class="card-title">{_safe_text(card.finding.title)}</h3>',
-        f'<span class="case-id">Case ID: <code>{_safe_text(card.alert_id)}</code></span>',
+        f'<span class="case-id">{_safe_text(card.alert_id)}</span>',
         "</div>",
-        f'<div class="chips">{"".join(chips)}</div>',
+        status_html,
+        "</div>",
+        f'<div class="meta-row">{"".join(meta_items)}</div>',
         f'<p class="card-summary">{_safe_text(display_summary)}</p>',
     ]
 
     if card.finding.evidence_summary:
         parts.append(
             '<p class="evidence-note">'
-            f"<strong>Evidence Summary:</strong> {_safe_text(card.finding.evidence_summary)}</p>"
+            f"<strong>Evidence:</strong> {_safe_text(card.finding.evidence_summary)}</p>"
         )
 
     if card.quarantine_enforced:
@@ -540,7 +735,7 @@ def _render_card(card: SocAlertCard) -> str:
             "Prompt-injection indicators were detected in untrusted telemetry; manual analyst "
             "review is required before taking action.</div>"
             '<div class="investigation-guidance">'
-            "<strong>Read-Only Investigation Guidance:</strong> Inspect the source IP address, "
+            "<strong>Read-only investigation:</strong> Inspect the source IP address, "
             "raw HTTP request headers, and correlated SIEM events before deciding whether to "
             "escalate or block traffic.</div>"
         )
@@ -552,15 +747,35 @@ def _render_card(card: SocAlertCard) -> str:
         sec_lbl = "Pass" if proof.security_check_passed else "Fail"
         avail_cls = "pass-text" if proof.availability_check_passed else "fail-text"
         avail_lbl = "Pass" if proof.availability_check_passed else "Fail"
+        attempt_label = (
+            f"{proof.attempts_used}/2 · Self-Corrected"
+            if proof.attempts_used > 1
+            else f"{proof.attempts_used}/2"
+        )
+        cve_delta_html = ""
+        if proof.before_cve_ids or proof.fixed_cve_ids or proof.introduced_cve_ids:
+            if proof.introduced_cve_ids:
+                cve_badge = (
+                    f'<span class="fail-text">{len(proof.introduced_cve_ids)} Regression(s)</span>'
+                )
+            else:
+                cve_badge = (
+                    f'<span class="pass-text">Fixed {len(proof.fixed_cve_ids)} CVE(s) · '
+                    "Zero Regressions</span>"
+                )
+            cve_delta_html = f'<div class="gate-item"><strong>CVE Delta</strong>{cve_badge}</div>'
         parts.append(
             '<div class="gate-strip">'
-            '<div class="gate-item"><strong>Security Check</strong>'
-            f'<span class="{sec_cls}">{sec_lbl}</span> — '
-            f"{_safe_text(proof.security_check_detail)}</div>"
-            '<div class="gate-item"><strong>Availability Check</strong>'
-            f'<span class="{avail_cls}">{avail_lbl}</span> — '
-            f"{_safe_text(proof.availability_check_detail)}</div>"
-            '<div class="gate-item"><strong>Verification Proof SHA-256</strong>'
+            '<div class="gate-item"><strong>Security check</strong>'
+            f'<span class="{sec_cls}">{sec_lbl}</span>'
+            f'<span class="gate-detail">{_safe_text(proof.security_check_detail)}</span></div>'
+            '<div class="gate-item"><strong>Availability check</strong>'
+            f'<span class="{avail_cls}">{avail_lbl}</span>'
+            f'<span class="gate-detail">{_safe_text(proof.availability_check_detail)}</span></div>'
+            '<div class="gate-item"><strong>Attempts</strong>'
+            f'<span class="mono">{_safe_text(attempt_label)}</span></div>'
+            f"{cve_delta_html}"
+            '<div class="gate-item"><strong>Proof SHA-256</strong>'
             f'<span class="mono" title="{_safe_text(proof_sha)}">'
             f"{_safe_text(proof_sha[:16])}…</span>"
             f'<div class="mono hash-full">{_safe_text(proof_sha)}</div></div>'
@@ -576,13 +791,13 @@ def _render_card(card: SocAlertCard) -> str:
         if prop.config_diff:
             open_attr = " open" if is_verified else ""
             parts.append(
-                f"<details{open_attr}><summary>Unified Configuration Diff "
+                f"<details{open_attr}><summary>Unified configuration diff "
                 f"({_safe_text(prop.proposal_id)})</summary>"
                 f"<pre>{_render_diff_html(prop.config_diff)}</pre></details>"
             )
         if prop.ansible_playbook_yaml:
             parts.append(
-                "<details><summary>Rendered Ansible Playbook (YAML)</summary>"
+                "<details><summary>Ansible playbook (YAML)</summary>"
                 f"<pre>{_safe_text(prop.ansible_playbook_yaml)}</pre></details>"
             )
 
@@ -592,19 +807,19 @@ def _render_card(card: SocAlertCard) -> str:
         ev_html = f'<ul class="evidence-list">{ev_items}</ul>' if ev_items else ""
         tl_html = f'<ul class="evidence-list">{tl_items}</ul>' if tl_items else ""
         parts.append(
-            f"<details><summary>Evidence &amp; Timeline</summary>{ev_html}{tl_html}</details>"
+            f"<details><summary>Evidence &amp; timeline</summary>{ev_html}{tl_html}</details>"
         )
 
     runbook = build_operator_runbook(card)
     if runbook is not None:
         steps = [
             ("1. Backup", runbook.backup_cmd),
-            ("2. Apply Verified Fix", runbook.apply_cmd),
-            ("3. Validate & Reload", runbook.validate_and_reload_cmd),
-            ("4. Live Verification", runbook.verify_cmd),
+            ("2. Apply verified fix", runbook.apply_cmd),
+            ("3. Validate & reload", runbook.validate_and_reload_cmd),
+            ("4. Live verification", runbook.verify_cmd),
             ("5. Rollback", runbook.rollback_cmd),
             (
-                "Ansible Alternative (Dry-Run & Apply)",
+                "Ansible alternative (dry-run & apply)",
                 f"{runbook.ansible_check_cmd}\n{runbook.ansible_apply_cmd}",
             ),
         ]
@@ -651,17 +866,16 @@ def _render_audit_trail(audit_entries: list[dict[str, Any]]) -> str:
             f'<td class="mono">{ts}</td>'
             f"<td>{ev_label}</td>"
             f'<td class="mono">{_safe_text(summary_raw)}</td>'
-            f"<td><details><summary>View Payload</summary>"
+            f"<td><details><summary>Payload</summary>"
             f"<pre>{_safe_text(detail_pretty)}</pre></details></td>"
             "</tr>"
         )
     count = len(audit_entries)
     noun = "Event" if count == 1 else "Events"
     return (
-        "<h2>Audit Trail</h2>"
+        "<h2>Audit trail</h2>"
         f"<details><summary>Show {count} Recorded Audit {noun}</summary>"
-        '<div class="table-wrap" style="border:none;border-top:1px solid var(--border);'
-        'border-radius:0 0 8px 8px;">'
+        '<div class="table-wrap">'
         "<table><thead><tr>"
         "<th>Timestamp</th><th>Event</th><th>Target / Category</th><th>Payload</th>"
         f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div></details>"
@@ -675,9 +889,9 @@ def render_html_report(
     title: str = "HiveWard SOC Case Dashboard",
 ) -> str:
     """Render a self-contained, offline, zero-JS, XSS-proof HTML SOC dashboard."""
-    generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    generated_at = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
     total_alerts = len(cards)
-    alert_noun = "Security Alert" if total_alerts == 1 else "Security Alerts"
+    alert_noun = "alert" if total_alerts == 1 else "alerts"
     crit_high = sum(1 for c in cards if c.finding.severity.value in {"critical", "high"})
     verified_count = sum(1 for c in cards if c.remediation_status == "sandbox_verified")
     quarantined_count = sum(1 for c in cards if c.quarantine_enforced)
@@ -686,15 +900,15 @@ def render_html_report(
     )
 
     kpi_html = [
-        '<div class="kpi"><div class="kpi-label">Total Alerts</div>'
+        '<div class="kpi"><div class="kpi-label">Total alerts</div>'
         f'<div class="kpi-value">{total_alerts}</div></div>',
-        '<div class="kpi kpi-crimson"><div class="kpi-label">Critical &amp; High</div>'
+        '<div class="kpi"><div class="kpi-label">Critical &amp; high</div>'
         f'<div class="kpi-value">{crit_high}</div></div>',
-        '<div class="kpi kpi-emerald"><div class="kpi-label">Sandbox Verified</div>'
+        '<div class="kpi kpi-positive"><div class="kpi-label">Sandbox verified</div>'
         f'<div class="kpi-value">{verified_count}</div></div>',
-        '<div class="kpi kpi-amber"><div class="kpi-label">Quarantined</div>'
+        '<div class="kpi"><div class="kpi-label">Quarantined</div>'
         f'<div class="kpi-value">{quarantined_count}</div></div>',
-        '<div class="kpi kpi-blue"><div class="kpi-label">Profiles Inspected</div>'
+        '<div class="kpi"><div class="kpi-label">Profiles Inspected</div>'
         f'<div class="kpi-value">{profiles_inspected}</div></div>',
     ]
 
@@ -715,26 +929,31 @@ def render_html_report(
             "<body>",
             '<div class="container">',
             '<header class="top">',
-            '<div class="eyebrow">HIVEWARD SECURITY OPERATIONS</div>',
+            "<div>",
+            '<div class="brand-row"><span class="brand-mark" aria-hidden="true"></span>'
+            '<span class="eyebrow">HIVEWARD SECURITY OPERATIONS</span></div>',
             f"<h1>{_safe_text(title)}</h1>",
-            f'<div class="meta">Generated {_safe_text(generated_at)} · '
-            f"{total_alerts} {alert_noun}</div>",
+            "</div>",
+            f'<div class="meta">{_safe_text(generated_at)}<br>{total_alerts} {alert_noun}</div>',
             "</header>",
-            f'<section class="kpi-strip">{"".join(kpi_html)}</section>',
-            _render_severity_bar(cards),
+            '<section class="overview-panel">'
+            f'<div class="kpi-strip">{"".join(kpi_html)}</div>'
+            f"{_render_severity_bar(cards)}"
+            "</section>",
             '<input class="filter-radio" type="radio" name="f" id="filter-all" checked>',
             '<input class="filter-radio" type="radio" name="f" id="filter-verified">',
             '<input class="filter-radio" type="radio" name="f" id="filter-quarantined">',
             '<input class="filter-radio" type="radio" name="f" id="filter-high">',
             '<nav class="filter-bar" aria-label="Filter alert cards">',
-            f'<label for="filter-all">All ({total_alerts})</label>',
-            f'<label for="filter-verified">Sandbox Verified ({verified_count})</label>',
-            f'<label for="filter-quarantined">Quarantined ({quarantined_count})</label>',
-            f'<label for="filter-high">Critical &amp; High ({crit_high})</label>',
+            f'<label for="filter-all">All {total_alerts}</label>',
+            f'<label for="filter-verified">Verified {verified_count}</label>',
+            f'<label for="filter-quarantined">Quarantined {quarantined_count}</label>',
+            f'<label for="filter-high">Critical &amp; high {crit_high}</label>',
             "</nav>",
             f'<section class="cards-list">{cards_html}</section>',
             audit_html,
-            "<footer>HiveWard Security Operations · Incident &amp; Remediation Report</footer>",
+            "<footer><span>HiveWard Security Operations</span>"
+            "<span>Offline incident &amp; remediation report</span></footer>",
             "</div>",
             "</body>",
             "</html>",

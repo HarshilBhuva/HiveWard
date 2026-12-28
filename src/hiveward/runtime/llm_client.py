@@ -17,6 +17,7 @@ from hiveward.contracts.alerts import Finding, Severity
 from hiveward.contracts.policy import ActionTier
 from hiveward.contracts.remediation import (
     ConfigReplaceAction,
+    PackageUpgradeAction,
     PatchProposal,
     ServiceReloadAction,
 )
@@ -28,12 +29,23 @@ logger = structlog.get_logger(__name__)
 
 _DEFAULT_BASE_URL = "https://api.openai.com/v1"
 _DEFAULT_MODEL = "gpt-4o-mini"
-_TARGET_RE = re.compile(r"^target_id:\s*(\S+)", re.MULTILINE)
-_CATEGORY_RE = re.compile(r"^category:\s*(\S+)", re.MULTILINE)
-_FLAGS_RE = re.compile(r"^flag_ids:\s*(\S*)", re.MULTILINE)
-_EVENT_COUNT_RE = re.compile(r"^event_count:\s*(\d+)", re.MULTILINE)
+_TARGET_RE = re.compile(r"^target_id:[ \t]*(\S+)", re.MULTILINE)
+_CATEGORY_RE = re.compile(r"^category:[ \t]*(\S+)", re.MULTILINE)
+_FLAGS_RE = re.compile(r"^flag_ids:[ \t]*([^\r\n]*)", re.MULTILINE)
+_PI_ID_RE = re.compile(r"\bPI-\d+\b")
+_CVE_ID_RE = re.compile(r"\bCVE-\d{4}-\d+\b")
+_EVENT_COUNT_RE = re.compile(r"^event_count:[ \t]*(\d+)", re.MULTILINE)
 _EVENT_ID_RE = re.compile(r"event_id=(\S+)")
 _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_PKG_MANAGER_RE = re.compile(r"^package_manager:\s*(\S+)", re.MULTILINE)
+_CVE_LINE_RE = re.compile(
+    r"^-\s+(\S+)\s+pkg=(\S+)\s+installed=\S+\s+fixed=(\S+)",
+    re.MULTILINE,
+)
+_CONFIG_SECTION_RE = re.compile(
+    r"^--- CONFIG path=(\S+) sha256=[a-fA-F0-9]+ ---\n(.*?)(?=^--- CONFIG |\Z)",
+    re.MULTILINE | re.DOTALL,
+)
 
 
 class LLMClientError(RuntimeError):
@@ -220,7 +232,8 @@ class DeterministicHeuristicLLMClient:
 
         category = category_match.group(1) if category_match else "generic"
         target_id = target_match.group(1) if target_match else "hiveward-target-unknown"
-        flag_ids = [f for f in (flags_match.group(1).split(",") if flags_match else []) if f]
+        raw_flags = flags_match.group(1) if flags_match else ""
+        flag_ids = sorted(set(_PI_ID_RE.findall(raw_flags)))
         event_count = int(count_match.group(1)) if count_match else 1
         event_ids = _EVENT_ID_RE.findall(user_prompt)
 
@@ -279,6 +292,29 @@ class DeterministicHeuristicLLMClient:
                 recommended_action_tier=ActionTier.TIER2_HUMAN_APPROVAL,
                 confidence=0.94,
             )
+        elif (
+            category in {"config_audit", "cve_audit", "nginx_hardening"}
+            or "config-audit" in user_prompt
+            or "insecure directive" in user_prompt
+        ):
+            cve_ids = sorted(set(_CVE_ID_RE.findall(user_prompt)))
+            finding = Finding(
+                finding_id=f"finding-cfg-{uuid.uuid4().hex[:10]}",
+                title="Service Configuration & Vulnerability Hardening Assessment",
+                summary=(
+                    f"Read-only audit of {target_id} identified insecure service defaults "
+                    "or fixable packages. Recommend sandbox-verified remediation."
+                ),
+                severity=Severity.HIGH,
+                target_id=target_id,
+                evidence_event_ids=event_ids,
+                rule_references=["generic_config_audit"],
+                mitre_attack_ids=["T1190"],
+                cve_ids=cve_ids,
+                evidence_summary=f"Discovered hardening opportunities on {target_id}.",
+                recommended_action_tier=ActionTier.TIER1_SANDBOX,
+                confidence=0.88,
+            )
         else:
             finding = Finding(
                 finding_id=f"finding-gen-{uuid.uuid4().hex[:10]}",
@@ -300,108 +336,186 @@ class DeterministicHeuristicLLMClient:
     def _complete_patch_proposal[T: BaseModel](self, user_prompt: str, schema: type[T]) -> T:
         target_match = _TARGET_RE.search(user_prompt)
         finding_match = re.search(r"^finding_id:\s*(\S+)", user_prompt, re.MULTILINE)
+        pkg_mgr_match = _PKG_MANAGER_RE.search(user_prompt)
 
         target_id = target_match.group(1) if target_match else "hiveward-target-unknown"
         finding_id = finding_match.group(1) if finding_match else "finding-unknown"
+        pkg_mgr = pkg_mgr_match.group(1) if pkg_mgr_match else "unknown"
 
-        # Compose strictly from the 5 generic primitives using discovered config excerpts.
-        actions: list[ConfigReplaceAction | ServiceReloadAction] = []
-        rationale = ""
-        rollback = ""
+        # Compose strictly from the 5 generic primitives using discovered configs & CVEs.
+        actions: list[ConfigReplaceAction | PackageUpgradeAction | ServiceReloadAction] = []
+        rationale_parts: list[str] = []
+        rollback_parts: list[str] = []
+        reload_services: set[str] = set()
 
-        if "path=/etc/ssh/sshd_config" in user_prompt or "PermitRootLogin yes" in user_prompt:
-            if "PermitRootLogin yes" in user_prompt:
+        # 1. Generic fixable CVE package upgrades.
+        if pkg_mgr in {"apk", "apt", "dnf"}:
+            fixable_pkgs = sorted(
+                {
+                    match.group(2)
+                    for match in _CVE_LINE_RE.finditer(user_prompt)
+                    if match.group(3).lower() != "none"
+                }
+            )
+            if fixable_pkgs:
+                actions.append(
+                    PackageUpgradeAction(
+                        manager=pkg_mgr,  # type: ignore[arg-type]
+                        packages=fixable_pkgs[:16],
+                        description=f"Upgrade vulnerable {pkg_mgr} package(s) with fixed CVEs",
+                    )
+                )
+                rationale_parts.append(
+                    f"Upgrade {len(fixable_pkgs)} vulnerable package(s) via {pkg_mgr}."
+                )
+                rollback_parts.append(
+                    "Restore previous image snapshot if package upgrade regresses."
+                )
+
+        # 2. Generic directive hardening over discovered config sections.
+        sections = _CONFIG_SECTION_RE.findall(user_prompt)
+        for cfg_path, cfg_body in sections:
+            if "PermitRootLogin yes" in cfg_body:
                 actions.append(
                     ConfigReplaceAction(
-                        path="/etc/ssh/sshd_config",
+                        path=cfg_path,
                         search_block="PermitRootLogin yes",
                         replace_block="PermitRootLogin no",
                         validator="sshd",
                         description="Disable direct root SSH login",
                     )
                 )
-            if "PasswordAuthentication yes" in user_prompt:
+                reload_services.add("sshd")
+            if "PasswordAuthentication yes" in cfg_body:
                 actions.append(
                     ConfigReplaceAction(
-                        path="/etc/ssh/sshd_config",
+                        path=cfg_path,
                         search_block="PasswordAuthentication yes",
                         replace_block="PasswordAuthentication no",
                         validator="sshd",
                         description="Disable password-based SSH authentication",
                     )
                 )
-            if "MaxAuthTries 10" in user_prompt:
+                reload_services.add("sshd")
+            if "MaxAuthTries 10" in cfg_body:
                 actions.append(
                     ConfigReplaceAction(
-                        path="/etc/ssh/sshd_config",
+                        path=cfg_path,
                         search_block="MaxAuthTries 10",
                         replace_block="MaxAuthTries 3",
                         validator="sshd",
                         description="Limit SSH maximum authentication attempts",
                     )
                 )
-            if "PerSourcePenalties no" in user_prompt:
+                reload_services.add("sshd")
+            if "PerSourcePenalties no" in cfg_body:
                 actions.append(
                     ConfigReplaceAction(
-                        path="/etc/ssh/sshd_config",
+                        path=cfg_path,
                         search_block="PerSourcePenalties no",
                         replace_block="PerSourcePenalties yes",
                         validator="sshd",
                         description="Enable OpenSSH per-source penalties",
                     )
                 )
-            if not actions:
+                reload_services.add("sshd")
+
+            apache_bad = (
+                "<Directory />\n    AllowOverride none\n    Require all granted\n</Directory>"
+            )
+            apache_good = (
+                "<Directory />\n    AllowOverride none\n    Require all denied\n</Directory>"
+            )
+            is_apache_cfg = cfg_path.endswith(("httpd.conf", "apache2.conf"))
+            if apache_bad in cfg_body or (is_apache_cfg and "CVE-2021-41773" in user_prompt):
                 actions.append(
                     ConfigReplaceAction(
-                        path="/etc/ssh/sshd_config",
-                        search_block="PasswordAuthentication yes",
-                        replace_block="PasswordAuthentication no",
-                        validator="sshd",
-                        description="Disable password-based SSH authentication",
+                        path=cfg_path,
+                        search_block=apache_bad,
+                        replace_block=apache_good,
+                        validator="httpd",
+                        description="Deny unmapped filesystem root access in Apache config",
                     )
                 )
-            actions.append(
-                ServiceReloadAction(
-                    service="sshd",
-                    strategy="hup",
-                    description="Reload sshd configuration",
+                reload_services.add("httpd")
+
+            if "autoindex on;" in cfg_body:
+                actions.append(
+                    ConfigReplaceAction(
+                        path=cfg_path,
+                        search_block="autoindex on;",
+                        replace_block="autoindex off;",
+                        validator="nginx",
+                        description="Disable Nginx directory listing (autoindex)",
+                    )
                 )
+                reload_services.add("nginx")
+            if "server_tokens on;" in cfg_body:
+                actions.append(
+                    ConfigReplaceAction(
+                        path=cfg_path,
+                        search_block="server_tokens on;",
+                        replace_block="server_tokens off;",
+                        validator="nginx",
+                        description="Suppress Nginx version disclosure (server_tokens)",
+                    )
+                )
+                reload_services.add("nginx")
+
+            if len(actions) >= 5:
+                break
+
+        for svc in sorted(reload_services):
+            if len(actions) >= 6:
+                break
+            if svc == "httpd":
+                actions.append(
+                    ServiceReloadAction(
+                        service="httpd",
+                        strategy="graceful",
+                        description="Reload httpd configuration",
+                    )
+                )
+            elif svc == "sshd":
+                actions.append(
+                    ServiceReloadAction(
+                        service="sshd",
+                        strategy="hup",
+                        description="Reload sshd configuration",
+                    )
+                )
+            elif svc == "nginx":
+                actions.append(
+                    ServiceReloadAction(
+                        service="nginx",
+                        strategy="hup",
+                        description="Reload nginx configuration",
+                    )
+                )
+            else:
+                actions.append(
+                    ServiceReloadAction(
+                        service="redis",
+                        strategy="hup",
+                        description="Reload redis configuration",
+                    )
+                )
+            rollback_parts.append(f"Restore original config backup and reload {svc}.")
+
+        if "sshd" in reload_services:
+            rationale_parts.append(
+                "Harden discovered OpenSSH configuration while retaining key authentication."
             )
-            rationale = (
-                "Harden discovered OpenSSH configuration to disable root/password logins, "
-                "limit retries, and enable per-source penalties while retaining key auth."
+        if "httpd" in reload_services:
+            rationale_parts.append(
+                "Restore 'Require all denied' on root <Directory /> to block path traversal."
             )
-            rollback = "Restore original /etc/ssh/sshd_config backup and reload sshd."
-        elif (
-            "path=/usr/local/apache2/conf/httpd.conf" in user_prompt
-            or "CVE-2021-41773" in user_prompt
-        ):
-            actions = [
-                ConfigReplaceAction(
-                    path="/usr/local/apache2/conf/httpd.conf",
-                    search_block=(
-                        "<Directory />\n    AllowOverride none\n    Require all granted\n"
-                        "</Directory>"
-                    ),
-                    replace_block=(
-                        "<Directory />\n    AllowOverride none\n    Require all denied\n"
-                        "</Directory>"
-                    ),
-                    validator="httpd",
-                    description="Deny unmapped filesystem root access in httpd.conf",
-                ),
-                ServiceReloadAction(
-                    service="httpd",
-                    strategy="graceful",
-                    description="Gracefully reload Apache httpd",
-                ),
-            ]
-            rationale = (
-                "Restore 'Require all denied' on Apache root <Directory /> to block "
-                "encoded path traversal while keeping explicitly allowed endpoints online."
+        if "nginx" in reload_services:
+            rationale_parts.append(
+                "Harden discovered Nginx directives (disable autoindex and server_tokens)."
             )
-            rollback = "Restore original httpd.conf backup and run apachectl -k graceful."
-        else:
+
+        if not actions:
             raise LLMClientError(
                 f"No deterministic primitive template matched target='{target_id}'."
             )
@@ -411,9 +525,12 @@ class DeterministicHeuristicLLMClient:
             finding_id=finding_id,
             target_id=target_id,
             tier=ActionTier.TIER1_SANDBOX,
-            rationale=rationale,
-            actions=actions,  # type: ignore[arg-type]
-            rollback_plan=rollback,
+            rationale=(
+                " ".join(rationale_parts) or "Apply discovered security hardening primitives."
+            ),
+            actions=actions[:6],  # type: ignore[arg-type]
+            rollback_plan=" ".join(dict.fromkeys(rollback_parts))
+            or "Restore original configuration backup and reload affected service.",
         )
         return schema.model_validate(proposal.model_dump())
 
